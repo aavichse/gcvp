@@ -1,0 +1,17 @@
+apiVersion: vp/v1alpha1
+kind: PatchPackage
+metadata:
+  id: CVE-2099-0001
+  version: "1"
+variants:
+  - name: mixed-test
+    worker: ebpf
+    mode: monitor
+    artifact: mixed.bpf.o
+    counters: [hits]
+    attach:
+      - {program: dispatch, type: uprobe, library: libz.so.1, symbol: inflateGetHeader}
+      - {program: observe_ingress, type: tc, interface: lo, direction: ingress}
+      - {program: observe_exec, type: tracepoint, category: sched, event: sched_process_exec}
+    tail_calls:
+      - {map: stages, index: 0, program: count_call}

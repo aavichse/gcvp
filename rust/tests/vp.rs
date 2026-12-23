@@ -205,7 +205,7 @@ async fn apply_only_requested_packages_and_rediscover_worker_ids() {
 kind: PatchPackage
 metadata: {{id: {package}, version: '1.0.0'}}
 variants:
-  - {{name: native, worker: ebpf, artifact: unused}}
+  - {{name: unavailable, worker: unregistered, artifact: unused}}
   - {{name: demo, worker: tetragon, artifact: policy.yaml}}
 "
             ),

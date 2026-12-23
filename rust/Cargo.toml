@@ -16,7 +16,13 @@ doctest = false
 name = "vpcli"
 path = "src/vpcli/main.rs"
 
+[features]
+native-ebpf = ["dep:libbpf-rs", "dep:object", "dep:gimli"]
+
 [dependencies]
+libbpf-rs = { version = "0.26.2", optional = true }
+object = { version = "0.37", optional = true, default-features = false, features = ["read", "elf"] }
+gimli = { version = "0.32", optional = true, default-features = false, features = ["read", "std"] }
 anyhow = "1.0.105"
 log = "0.4"
 libc = "0.2"

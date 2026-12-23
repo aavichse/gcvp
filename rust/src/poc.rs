@@ -102,6 +102,11 @@ fn run(mut stop_rx: Receiver<()>, vp_dir: std::path::PathBuf) {
     };
     runtime.block_on(async {
         let mut manager = crate::patch::PatchManager::default();
+        #[cfg(feature = "native-ebpf")]
+        match crate::ebpf::EbpfHandler::configured() {
+            Ok(handler) => manager.register(handler),
+            Err(error) => log::error!("native eBPF registration failed: {error:#}"),
+        }
         let mut requests = crate::ipc::start(vp_dir.with_file_name("vp.sock"));
         let mut updates = crate::command::subscribe();
         updates.mark_changed();
