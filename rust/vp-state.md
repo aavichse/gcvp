@@ -44,7 +44,11 @@ The relationship looks like this:
                          Mode: enforce
 ```
 
-Currently, only the **first supported variant** is selected from each package.
+The manager selects the **first supported variant** within the requested
+mode. [Native packages with modes](ebpf-handler.md#monitoring-and-enforcement)
+default to monitoring. A policy update can promote one package to enforcement
+or return it to monitoring. Packages without mode declarations keep their
+original selection order.
 
 ---
 
@@ -134,6 +138,8 @@ worker
 SHA256(artifact_bytes)
 ```
 
+Mode-aware packages also hash the mode. Native packages with configuration
+hash the serialized deployment options. Each mode has separate counters.
 An unchanged revision reuses its tracked UUID. Changing the version, worker
 or artifact can create a new instance with the same patch ID. Restarting
 the agent or dropping and reassigning the package starts a new tracking
@@ -352,7 +358,9 @@ For every tracked instance
 
 The agent makes one inventory request per relevant worker and matches all tracked instances against that inventory.
 
-**Periodic monitoring is read-only.** If someone deletes a Tetragon policy externally, the agent reports it as `missing`. It does not automatically reinstall it during the polling cycle.
+Tetragon inventory is read-only. An externally deleted Tetragon policy
+is reported as `missing` until reassignment. The native eBPF worker can
+repair links for the selected revision and the last verified fallback.
 
 See [PatchManager::refresh_status](src/patch.rs#L164).
 
@@ -454,7 +462,7 @@ echo 'dump patches' | nc -U "$sock" | jq '
     instance_id,
     worker_id: .report.worker_internal_id,
     status: .report.status,
-    mode: .report.extended_info.mode,
+    mode: (.mode // .report.extended_info.mode),
     error: .report.error,
     last_checked: (.report.checked_at_unix | todateiso8601?)
   }'
