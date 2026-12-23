@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const TABS: [&str; 5] = ["Policy", "Packages", "Patches", "Instances", "Incidents"];
 const HEADINGS: [&str; 5] = [
-    "     #    ASSIGNED PACKAGE     RESOLUTION",
+    "     #    ASSIGNED PACKAGE     REQUESTED   RESOLUTION",
     " PACKAGE ID          RESULT     VERSION     PATCH ID / ERROR",
     " PATCH ID                           VERSION     WORKER       INSTANCE ID",
     " INSTANCE ID   PATCH ID                           STATUS      SELECTION    WORKER ID   WORKER       CHECKED",
@@ -68,10 +68,16 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
             None => "pending",
         };
         let number = i + 1;
+        let mode = snapshot
+            .policy
+            .modes
+            .get(name)
+            .map(String::as_str)
+            .unwrap_or("default");
         policy.push(Row {
             key: format!("{number}:{name}"),
-            text: format!(" {number:>5}    {name:<20.19} {state}"),
-            detail: json!({"position":number,"package_id":name,"resolution":state}),
+            text: format!(" {number:>5}    {name:<20.19} {mode:<11.10} {state}"),
+            detail: json!({"position":number,"package_id":name,"requested_mode":mode,"resolution":state}),
         });
     }
     for item in snapshot.instances {

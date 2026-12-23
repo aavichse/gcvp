@@ -18,6 +18,8 @@ use tokio::time::timeout;
 #[derive(Deserialize)]
 struct Policy {
     packages: Vec<String>,
+    #[serde(default)]
+    modes: std::collections::HashMap<String, String>,
 }
 
 #[derive(Deserialize, serde::Serialize)]
@@ -160,7 +162,8 @@ mod tests {
     fn views_distinguish_desired_and_observed_state() {
         let mut app = view::App::new("vp.sock".into());
         app.update(Ok(Snapshot {
-            policy: Policy { packages: vec!["A".into(),"A".into(),"B".into(),"C".into()] },
+            policy: Policy { packages: vec!["A".into(),"A".into(),"B".into(),"C".into()],
+            modes: [("A".to_string(),"enforce".to_string())].into() },
             packages: serde_json::from_value(json!([
                 {"package_id":"A","patch_id":"A-demo","instance_id":"v2","version":"2","variant":"demo","worker":"tetragon"},
                 {"package_id":"B","error":"bad manifest\u{1b}[2J"}
@@ -176,6 +179,7 @@ mod tests {
         let policy = app.render(100, 24);
         assert_eq!(policy.matches("resolved").count(), 2);
         assert!(policy.contains("pending"));
+        assert!(policy.contains("enforce") && policy.contains("default"));
         app.key(b'2');
         assert!(app.render(100, 24).contains("bad manifest?[2J"));
         app.key(b'3');
@@ -203,7 +207,10 @@ mod tests {
         let detail = app.render(100, 24);
         assert!(detail.contains("STALE") && detail.contains("worker_internal_id"));
         app.update(Ok(Snapshot {
-            policy: Policy { packages: vec![] },
+            policy: Policy {
+                packages: vec![],
+                modes: Default::default(),
+            },
             packages: vec![],
             incidents: vec![],
             instances: vec![],
@@ -216,7 +223,10 @@ mod tests {
     fn fifth_tab_shows_the_incident_payload_even_after_withdrawal() {
         let mut app = view::App::new("vp.sock".into());
         app.update(Ok(Snapshot {
-            policy: Policy { packages: vec![] },
+            policy: Policy {
+                packages: vec![],
+                modes: Default::default(),
+            },
             packages: vec![],
             instances: vec![],
             incidents: vec![json!({"event":"vp-incident","data":{
