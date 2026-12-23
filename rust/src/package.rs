@@ -28,6 +28,23 @@ pub(crate) struct Variant {
     pub(crate) name: String,
     pub(crate) worker: String,
     artifact: String,
+    #[serde(default, deserialize_with = "deserialize_mode")]
+    pub(crate) mode: Option<crate::command::Mode>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(default)]
+    attach: Vec<crate::ebpf::Hook>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(default)]
+    tail_calls: Vec<crate::ebpf::Slot>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(default)]
+    counters: Vec<String>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(default)]
+    structures: Vec<crate::ebpf::Field>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(default)]
+    arch: Option<String>,
     #[serde(default, deserialize_with = "deserialize_when")]
     pub(crate) when: Option<When>,
 }
@@ -37,6 +54,12 @@ pub(crate) struct Variant {
 pub struct When {
     #[serde(rename = "tetragon.uprobe_regs_change")]
     pub(crate) uprobe_regs_change: bool,
+}
+
+fn deserialize_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<crate::command::Mode>, D::Error> {
+    crate::command::Mode::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_when<'de, D: serde::Deserializer<'de>>(
@@ -90,6 +113,22 @@ pub(crate) fn load(root: &Path, id: &str) -> Result<PatchPackage> {
         package.metadata.id == id && !package.metadata.version.trim().is_empty(),
         "invalid package metadata"
     );
+    if package.variants.iter().any(|v| v.mode.is_some()) {
+        ensure!(
+            package
+                .variants
+                .iter()
+                .all(|v| v.worker == "ebpf" && v.mode.is_some()),
+            "mode-aware packages require an explicit mode on each native variant"
+        );
+        ensure!(
+            package
+                .variants
+                .iter()
+                .any(|v| v.mode == Some(crate::command::Mode::Monitor)),
+            "mode-aware packages require a monitoring variant"
+        );
+    }
     Ok(package)
 }
 
@@ -117,7 +156,33 @@ pub(crate) fn load_variant(
         hash.update(u32::try_from(field.len())?.to_be_bytes());
         hash.update(field);
     }
+    if let Some(mode) = variant.mode {
+        hash.update(b"vp-mode-v1");
+        hash.update(serde_json::to_vec(&mode)?);
+    }
+    #[cfg(feature = "native-ebpf")]
+    let native = {
+        let config = crate::ebpf::Config {
+            attach: variant.attach.clone(),
+            tail_calls: variant.tail_calls.clone(),
+            counters: variant.counters.clone(),
+            structures: variant.structures.clone(),
+            arch: variant.arch.clone(),
+        };
+        if config != Default::default() {
+            ensure!(
+                variant.worker == "ebpf",
+                "native options require worker ebpf"
+            );
+            hash.update(b"ebpf-config-v1");
+            hash.update(serde_json::to_vec(&config)?);
+        }
+        config
+    };
     Ok(PatchSpec {
+        mode: variant.mode,
+        #[cfg(feature = "native-ebpf")]
+        native,
         patch_id: format!("{id}-{}", variant.name),
         fingerprint: format!("{:x}", hash.finalize()),
         package_id: id.clone(),

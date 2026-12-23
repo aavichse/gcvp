@@ -1,7 +1,10 @@
 //! In-memory desired specs and worker observations, owned by the POC thread.
 use crate::incident::{Reporter, Target, Targets};
 pub use crate::package::When;
-use crate::{command::VpPolicy, package};
+use crate::{
+    command::{Mode, VpPolicy},
+    package,
+};
 use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -10,7 +13,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct PatchSpec {
     pub patch_id: String,
     #[serde(skip)]
@@ -19,8 +22,13 @@ pub struct PatchSpec {
     pub version: String,
     pub variant: String,
     pub worker: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
     #[serde(skip)]
     pub artifact: Vec<u8>,
+    #[cfg(feature = "native-ebpf")]
+    #[serde(skip)]
+    pub native: crate::ebpf::Config,
 }
 
 #[derive(Serialize)]
@@ -109,6 +117,10 @@ pub trait PatchHandler: Send {
     /// Remove one previously applied instance by its exact worker handle.
     async fn remove(&mut self, handle: &str) -> Result<()>;
 
+    /// Limit active repair to selected revisions. Still inventory retiring
+    /// handles so ownership can be checked before withdrawal.
+    fn set_desired(&mut self, _handles: HashSet<String>) {}
+
     /// Translate native state into PatchInstanceStatus and keep native details in extended_info.
     /// Return a complete snapshot of worker observations keyed by handle.
     /// A missing entry in a successful snapshot means the patch is absent.
@@ -116,6 +128,16 @@ pub trait PatchHandler: Send {
 }
 
 impl PatchInstance {
+    fn ready(&self) -> bool {
+        let expected = if self.spec.mode == Some(Mode::Monitor) {
+            PatchInstanceStatus::Monitoring
+        } else {
+            PatchInstanceStatus::Enabled
+        };
+        self.report
+            .as_ref()
+            .is_some_and(|r| r.observation.status == expected)
+    }
     /// Stores the latest observation and check time, logging any change in the observation.
     /// An unknown observation keeps the last known worker ID when it has no ID of its own.
     fn observe(&mut self, mut observation: Observation, checked_at_unix: u64) {
@@ -170,6 +192,9 @@ pub struct PatchManager {
     handlers: HashMap<&'static str, Box<dyn PatchHandler>>,
     // A fingerprint identifies the exact revision to reuse on repeated assignments.
     packages: BTreeMap<String, Result<String, String>>,
+    // Preserve one verified revision through failed or pending replacements,
+    // including temporary inventory failures while repairing the fallback.
+    verified: HashMap<String, String>,
     instances: HashMap<String, PatchInstance>,
 }
 
@@ -205,11 +230,24 @@ impl PatchManager {
         self.handlers.insert(handler.worker(), Box::new(handler));
     }
 
-    /// Refreshes the status of tracked patches through read-only worker inventory calls.
+    /// Repair the selected revision and its last verified fallback.
     /// A successful inventory that omits a handle means `Missing`.
     /// An inventory error means `Unknown`.
     async fn refresh_status(&mut self) {
         for (worker, handler) in &mut self.handlers {
+            // Keep the verified fallback repairing links until the selected
+            // variant is healthy, even when promotion fails to load.
+            let desired = self
+                .instances
+                .iter()
+                .filter(|(_, i)| i.spec.worker == *worker)
+                .filter(|(key, i)| {
+                    let id = &i.spec.package_id;
+                    self.packages.get(id).and_then(|r| r.as_ref().ok()) == Some(*key)
+                        || self.verified.get(id) == Some(*key)
+                })
+                .map(|(_, i)| i.handle.clone())
+                .collect();
             let mut instances = self
                 .instances
                 .values_mut()
@@ -218,6 +256,7 @@ impl PatchManager {
             if instances.peek().is_none() {
                 continue;
             }
+            handler.set_desired(desired);
             let inventory = handler.inventory().await;
             let checked_at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -271,18 +310,39 @@ impl PatchManager {
                 true
             });
         }
+        for (id, selection) in &self.packages {
+            if let Ok(key) = selection {
+                if self.instances[key].ready() && self.verified.get(id) != Some(key) {
+                    self.verified.insert(id.clone(), key.clone());
+                }
+            }
+        }
     }
 
     async fn select(
         &mut self,
         root: &Path,
         package_id: &str,
+        requested: Option<Mode>,
         context: &mut SelectionContext,
     ) -> Result<PatchSpec> {
         let package = package::load(root, package_id)?;
+        let mode = if package.variants.iter().any(|v| v.mode.is_some()) {
+            Some(requested.unwrap_or(Mode::Monitor))
+        } else if requested.is_some() {
+            bail!("package does not declare mode-specific variants")
+        } else {
+            None
+        };
         let mut supported = false;
         let mut first_error = None;
+        if mode.is_some() && !package.variants.iter().any(|v| v.mode == mode) {
+            bail!("package has no variant for the requested mode");
+        }
         for variant in &package.variants {
+            if variant.mode != mode {
+                continue;
+            }
             let Some(handler) = self.handlers.get_mut(variant.worker.as_str()) else {
                 continue;
             };
@@ -342,7 +402,7 @@ impl PatchManager {
     }
 
     /// Inspect before deletion and confirm absence before dropping the tracking record.
-    /// Retry withdrawals and retire superseded variants after the replacement is enforcing.
+    /// Retire superseded variants after the replacement verifies its requested mode.
     pub async fn poll(&mut self, updates: &watch::Receiver<VpPolicy>) {
         self.refresh_status().await;
         self.withdraw(updates, true).await;
@@ -361,10 +421,9 @@ impl PatchManager {
                     Some(Err(_)) => false,
                     Some(Ok(selected)) => {
                         let replacement = &self.instances[selected];
-                        replacement.spec.variant != instance.spec.variant
-                            && replacement.report.as_ref().is_some_and(|report| {
-                                report.observation.status == PatchInstanceStatus::Enabled
-                            })
+                        (replacement.spec.variant != instance.spec.variant
+                            || (instance.spec.worker == "ebpf" && selected != key))
+                            && replacement.ready()
                     }
                 };
                 retire.then(|| key.clone())
@@ -441,7 +500,9 @@ impl PatchManager {
             if packages.contains_key(id) {
                 continue;
             }
-            let selected = self.select(root, id, &mut context).await;
+            let selected = self
+                .select(root, id, policy.modes.get(id).copied(), &mut context)
+                .await;
             if updates.has_changed().unwrap_or(true) {
                 return;
             }
@@ -454,6 +515,7 @@ impl PatchManager {
             }
             packages.insert(id.clone(), result);
         }
+        self.verified.retain(|id, _| packages.contains_key(id));
         self.packages = packages;
         // A load failure for an assigned package is not a withdrawal.
         self.poll(updates).await;

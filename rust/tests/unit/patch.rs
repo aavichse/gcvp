@@ -79,6 +79,7 @@ variants:
     for ids in [vec![a, b], vec![b, c, c], vec![], vec![a]] {
         sender.send_replace(VpPolicy {
             packages: ids.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
         });
         manager.process(root.path(), &mut updates).await;
         let expected: HashSet<_> = ids.into_iter().collect();
