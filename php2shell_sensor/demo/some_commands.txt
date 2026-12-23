@@ -1,0 +1,37 @@
+
+tail -f /var/log/ai-counter-sec/*.log /var/log/apache2/access.log
+
+curl http://192.0.2.5/webapp/upload.php
+./attack-618-UAF.sh
+./attack-619-UAF.sh
+./trigger-OOM.py
+
+-----------
+./clear-logs.sh
+deploy-detect.sh php php2shell
+----tail -f /var/log/ai-counter-sec/*.log /var/log/apache2/access.log
+
+curl http://192.0.2.5/webapp/upload.php
+./attack-618-UAF.sh
+./attack-619-UAF.sh
+./trigger-OOM.py
+
+-------
+
+./clear-logs.sh
+deploy-block.sh php php2shell
+
+curl http://192.0.2.5/webapp/upload.php
+./attack-618-UAF.sh
+./attack-619-UAF.sh
+./trigger-OOM.py
+
+
+
+
+ffmpeg -i "/mnt/c/Users/lschiff/Documents/ai-counter-sec/Recording 2026-11-06 124057.mp4" \
+       -c:v libx264 -preset slow -crf 23 \
+       -c:a aac -b:a 128k \
+       -movflags +faststart \
+       -pix_fmt yuv420p \
+       "Recording 2026-11-06 124057.compact.mp4"
