@@ -1,0 +1,43 @@
+[package]
+name = "darust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Static library linked into gc-detection-agent (see detection/CMakeLists.txt).
+# C entry points are declared in include/da_rust.h.
+# staticlib: what the agent links. rlib: lets the integration tests in tests/ use the crate.
+[lib]
+crate-type = ["staticlib", "rlib"]
+# No doctests: they would need the C stand-ins from tests/common, and the ABB image ships no rustdoc.
+doctest = false
+
+[[bin]]
+name = "vpcli"
+path = "src/vpcli/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+log = "0.4"
+libc = "0.2"
+prost = "0.14"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10.0"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "io-util", "net", "time", "macros", "sync"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protoc-bin-vendored-linux-x86_64 = "3"
+
+[dev-dependencies]
+tokio-stream = { version = "0.1", features = ["net"] }
+tempfile = "3"

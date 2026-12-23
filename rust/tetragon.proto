@@ -1,0 +1,118 @@
+// Subset of https://github.com/cilium/tetragon/blob/v1.8.0/api/v1/tetragon/sensors.proto
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package tetragon;
+
+service FineGuidanceSensors {
+  rpc GetEvents(GetEventsRequest) returns (stream GetEventsResponse);
+  rpc AddTracingPolicy(AddTracingPolicyRequest) returns (AddTracingPolicyResponse);
+  rpc DeleteTracingPolicy(DeleteTracingPolicyRequest) returns (DeleteTracingPolicyResponse);
+  rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc ListTracingPolicies(ListTracingPoliciesRequest) returns (ListTracingPoliciesResponse);
+}
+
+message AddTracingPolicyRequest {
+  string yaml = 1;
+  string domain = 2;
+}
+message AddTracingPolicyResponse {}
+
+message DeleteTracingPolicyRequest {
+  string name = 1;
+  string namespace = 2;
+  string domain = 3;
+}
+message DeleteTracingPolicyResponse {}
+
+message GetVersionRequest {}
+message GetVersionResponse {
+  string version = 1;
+}
+
+message GetInfoRequest {}
+message GetInfoResponse {
+  message Probe {
+    string name = 1;
+    // Wire-compatible with google.protobuf.BoolValue. Presence distinguishes unknown from false.
+    BoolValue enabled = 2;
+  }
+  repeated Probe probes = 3;
+}
+message BoolValue { bool value = 1; }
+
+message ListTracingPoliciesRequest {}
+message ListTracingPoliciesResponse {
+  repeated TracingPolicyStatus policies = 1;
+}
+enum TracingPolicyState {
+  TP_STATE_UNKNOWN = 0;
+  TP_STATE_ENABLED = 1;
+  TP_STATE_DISABLED = 2;
+  TP_STATE_LOAD_ERROR = 3;
+  TP_STATE_ERROR = 4;
+  TP_STATE_LOADING = 5;
+  TP_STATE_UNLOADING = 6;
+  TP_STATE_SKIPPED = 7;
+  TP_STATE_PARTIALLY_ENABLED = 8;
+}
+enum TracingPolicyMode {
+  TP_MODE_UNKNOWN = 0;
+  TP_MODE_ENFORCE = 1;
+  TP_MODE_MONITOR = 2;
+  TP_MODE_MONITOR_ONLY = 3;
+}
+message TracingPolicyStatus {
+  uint64 id = 1;
+  string name = 2;
+  string namespace = 3;
+  repeated string sensors = 5;
+  string error = 8;
+  TracingPolicyState state = 9;
+  uint64 kernel_memory_bytes = 10;
+  TracingPolicyMode mode = 11;
+  string domain = 13;
+}
+
+// Wire subset of v1.8.0 events.proto and tetragon.proto. Unknown fields are skipped.
+message GetEventsRequest { repeated Filter allow_list = 1; }
+message Filter { repeated string policy_names = 10; }
+message GetEventsResponse {
+  oneof event {
+    ProcessKprobe process_kprobe = 9;
+    ProcessUprobe process_uprobe = 12;
+  }
+  EventTime time = 1001;
+}
+message EventTime { int64 seconds = 1; int32 nanos = 2; }
+message UInt32Value { uint32 value = 1; }
+message Process {
+  string exec_id = 1;
+  UInt32Value pid = 2;
+  UInt32Value uid = 3;
+  string binary = 5;
+  string docker = 11;
+}
+enum KprobeAction {
+  KPROBE_ACTION_UNKNOWN = 0;
+  KPROBE_ACTION_POST = 1;
+  KPROBE_ACTION_SIGKILL = 3;
+  KPROBE_ACTION_OVERRIDE = 5;
+  KPROBE_ACTION_SIGNAL = 10;
+}
+message ProcessKprobe {
+  Process process = 1;
+  Process parent = 2;
+  string function_name = 3;
+  KprobeAction action = 6;
+  string policy_name = 8;
+  KprobeAction return_action = 9;
+}
+message ProcessUprobe {
+  Process process = 1;
+  Process parent = 2;
+  string path = 3;
+  string symbol = 4;
+  string policy_name = 5;
+  KprobeAction action = 12;
+}
