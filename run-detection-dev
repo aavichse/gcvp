@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+# run-detection-dev: run gc-detection-agent natively on this host, with no real aggregator or
+# controller (development / demo use).
+#
+#   Tetragon         privileged Docker container  local gRPC over a shared Unix socket
+#   stub controller   gc-stub-controller (python3)  answers the agent's controller IPC calls
+#   fake aggregator   openssl s_server              in the FOREGROUND: type CJR commands here
+#   detection agent   gc-detection-agent            connects to the fake aggregator over TLS
+#
+# Installed to sbin next to gc-detection-agent and gc-stub-controller only by a developer build
+# (gc-build workflow --preset <name> -DDEV=ON). Everything except the test
+# certificates is found relative to this script. The bundled libraries in ../lib are used because
+# the host's GLib may be older than the agent's. Docker access is required.
+#
+# Usage: run-detection-dev [-- extra gc-detection-agent args]
+#   then type e.g.  {"execute": "get-time"}     Ctrl-C stops everything.
+#
+# Environment:
+#   GUARDICORE_REPO  root of the guardicore repo (required); test certs are read from
+#                    $GUARDICORE_REPO/agents/agent-common/tests/certs
+#   TETRAGON_IMAGE   upstream image (default: quay.io/cilium/tetragon:v1.8.0)
+#   TETRAGON_SOCKET  absolute path in a private directory visible to the Docker daemon
+#   PORT             fake aggregator port         (default: 18443)
+#   WORK             agent root for logs and storage (default: parent of sbin)
+#   VERBOSE          1 = pass -v to the agent     (default: 1)
+#
+# Root-only features (IoT capture, process logging, FIM on root-owned paths, reading the machine
+# UUID) need the script run with sudo -E.
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+PORT=${PORT:-18443}
+WORK=${WORK:-$SCRIPT_DIR/..}
+WORK=$(realpath -m -- "$WORK")
+VERBOSE=${VERBOSE:-1}
+TETRAGON_IMAGE=${TETRAGON_IMAGE:-quay.io/cilium/tetragon:v1.8.0}
+AGENT_BIN="$SCRIPT_DIR/gc-detection-agent"
+AGENT_LIBS=$(cd "$SCRIPT_DIR/../lib" 2>/dev/null && pwd || true)
+SERVER_NAME=guardicore-detection-server-v2   # must be a SAN of test_server_cert.pem
+
+log() { echo "[run-detection-dev] $*" >&2; }
+die() { log "error: $*"; exit 1; }
+port_listening() { [[ -n $(ss -Htln "sport = :$PORT" 2>/dev/null) ]]; }
+
+# --- preflight -----------------------------------------------------------------------------
+[[ ${1:-} == -- ]] && shift
+[[ -n ${GUARDICORE_REPO:-} ]] || die "GUARDICORE_REPO is not set (root of the guardicore repo, used for test certs)"
+[[ -d $GUARDICORE_REPO/agents ]] || die "GUARDICORE_REPO=$GUARDICORE_REPO does not look like the guardicore repo (no agents/)"
+CERTS="$GUARDICORE_REPO/agents/agent-common/tests/certs"
+
+# Prefer the stub installed next to this script; fall back to the repo copy.
+STUB="$SCRIPT_DIR/gc-stub-controller"
+[[ -f $STUB ]] || STUB="$GUARDICORE_REPO/agents/detection/stub_controller/gc-stub-controller.py"
+
+command -v docker >/dev/null || die "docker not found"
+[[ -r /sys/kernel/btf/vmlinux ]] || die "Tetragon requires host kernel BTF"
+command -v python3 >/dev/null || die "python3 not found"
+command -v openssl >/dev/null || die "openssl not found"
+command -v ss >/dev/null || die "ss (iproute2) not found"
+[[ -x $AGENT_BIN ]] || die "$AGENT_BIN not found - run this script from the installed sbin directory"
+[[ -n $AGENT_LIBS ]] || die "bundled library dir $SCRIPT_DIR/../lib not found"
+[[ -f $STUB ]] || die "gc-stub-controller not found next to this script or in the repo"
+for f in test_ca.pem test_cert.pem test_key.pem test_server_cert.pem test_server_key.pem; do
+    [[ -r $CERTS/$f ]] || die "missing test cert $CERTS/$f"
+done
+if port_listening; then
+    die "port $PORT is already in use (another s_server?) - stop it or set PORT=<other>"
+fi
+
+mkdir -p "$WORK"/{run,logs,storage/config}
+STUB_LOG="$WORK/logs/stub-controller.log"
+AGENT_LOG="$WORK/logs/gc-detection-agent.log"
+AGENT_OUT="$WORK/logs/gc-detection-agent.stdout.log"
+: >"$STUB_LOG"; : >"$AGENT_LOG"
+
+TETRAGON_LOG="$WORK/logs/tetragon.log"
+TETRAGON_ID=""
+SNAP_SOCKET_DIR=""
+PIDS=()
+TMP=$(mktemp -d /tmp/gc-detection.XXXXXXXX)
+cleanup() {
+    trap - EXIT INT TERM
+    log "stopping..."
+    for pid in "${PIDS[@]}"; do kill "$pid" 2>/dev/null || true; done
+    if [[ -n $TETRAGON_ID ]]; then
+        if docker stop -t 10 "$TETRAGON_ID" >/dev/null; then
+            [[ ! -S $TETRAGON_SOCKET ]] || unlink "$TETRAGON_SOCKET"
+        fi
+    fi
+    wait 2>/dev/null || true
+    if [[ -n $SNAP_SOCKET_DIR ]]; then
+        rmdir "$SNAP_SOCKET_DIR" || log "could not remove $SNAP_SOCKET_DIR"
+    fi
+    [[ ! -L $TMP/root ]] || unlink "$TMP/root"
+    rmdir "$TMP" || true
+    log "logs: $AGENT_LOG  $STUB_LOG  $TETRAGON_LOG"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# Both nanomsg channels are derived from GC_ROOT/run. Keep the path passed to
+# bind/connect short even when WORK is deep inside the build artifacts.
+ln -s "$WORK" "$TMP/root"
+# Snap's dockerd sees the snap base at /usr and /opt. Bind the VM's files instead.
+DOCKER_HOST_FS=
+if [[ $(command -v docker) == /snap/bin/docker ]]; then
+    DOCKER_HOST_FS=/var/lib/snapd/hostfs
+fi
+if [[ -z ${TETRAGON_SOCKET:-} && -n $DOCKER_HOST_FS ]]; then
+    # Snap's daemon has a private /tmp and cannot see arbitrary paths under /var/lib.
+    SNAP_SOCKET_DIR=$(mktemp -d /var/snap/docker/common/gc-detection.XXXXXXXX)
+    TETRAGON_SOCKET="$SNAP_SOCKET_DIR/tetragon.sock"
+fi
+TETRAGON_SOCKET=${TETRAGON_SOCKET:-$TMP/root/run/tetragon/tetragon.sock}
+SOCKET_DIR=$(dirname "$TETRAGON_SOCKET")
+CONTAINER_ADDR="unix:///run/gc-tetragon/$(basename "$TETRAGON_SOCKET")"
+[[ $TETRAGON_SOCKET == /* ]] || die "TETRAGON_SOCKET must be an absolute path"
+
+# Keep the socket directory private. The gRPC endpoint grants control of host policies.
+mkdir -p -m 700 "$SOCKET_DIR"
+[[ -O $SOCKET_DIR && ! -L $SOCKET_DIR && $(stat -c %a "$SOCKET_DIR") == 700 ]] ||
+    die "use a private directory owned by the current user (mode 700): $SOCKET_DIR"
+[[ ! -e $TETRAGON_SOCKET && ! -L $TETRAGON_SOCKET ]] || die "$TETRAGON_SOCKET already exists"
+# The agent translates absolute uprobe paths into this container's mount namespace.
+UPROBE_MOUNTS=(--mount "type=bind,src=$DOCKER_HOST_FS/usr,dst=/host/usr,readonly")
+if [[ -d /opt ]]; then
+    UPROBE_MOUNTS+=(--mount "type=bind,src=$DOCKER_HOST_FS/opt,dst=/host/opt,readonly")
+fi
+TETRAGON_ID=$(docker run -d --rm --privileged --pid=host --cgroupns=host \
+    "${UPROBE_MOUNTS[@]}" \
+    -v /sys/kernel/btf/vmlinux:/var/lib/tetragon/btf:ro \
+    --mount "type=bind,src=$(realpath -- "$SOCKET_DIR"),dst=/run/gc-tetragon" \
+    "$TETRAGON_IMAGE" --server-address="$CONTAINER_ADDR")
+docker logs -f "$TETRAGON_ID" >"$TETRAGON_LOG" 2>&1 </dev/null &
+PIDS+=($!)
+deadline=$((SECONDS + 30))
+until [[ -S $TETRAGON_SOCKET ]] && docker exec "$TETRAGON_ID" tetra \
+    --timeout 1s --server-address="$CONTAINER_ADDR" tracingpolicy list >/dev/null 2>&1; do
+    (( SECONDS < deadline )) || die "Tetragon readiness timed out, see $TETRAGON_LOG"
+    docker inspect "$TETRAGON_ID" >/dev/null 2>&1 || die "Tetragon exited, see $TETRAGON_LOG"
+    sleep 0.2
+done
+if [[ ! -w $TETRAGON_SOCKET ]]; then
+    docker exec "$TETRAGON_ID" chown -h "$(id -u):$(id -g)" "${CONTAINER_ADDR#unix://}"
+fi
+[[ -w $TETRAGON_SOCKET ]] || die "cannot connect to $TETRAGON_SOCKET"
+log "Tetragon up ($TETRAGON_ID), socket: $TETRAGON_SOCKET, log: $TETRAGON_LOG"
+
+# --- 1. stub controller --------------------------------------------------------------------
+STUB_SOCK="$TMP/root/run/guardicore_ca_channel.ipc"
+python3 -u "$STUB" "ipc://$STUB_SOCK" >"$STUB_LOG" 2>&1 </dev/null &
+PIDS+=($!)
+for _ in $(seq 50); do [[ -S $STUB_SOCK ]] && break; sleep 0.1; done
+[[ -S $STUB_SOCK ]] || die "stub controller did not start, see $STUB_LOG"
+log "stub controller up ($STUB_SOCK), log: $STUB_LOG"
+
+# --- 2. agent (started once the fake aggregator below is listening) ------------------------
+agent_args=(-m tcp-tls -p "127.0.0.1:$PORT" -r "$SERVER_NAME"
+            -A "$CERTS/test_ca.pem" -C "$CERTS/test_cert.pem" -K "$CERTS/test_key.pem"
+            -l "$AGENT_LOG" -f "$TMP/root/run/gc-detection-agent.pid")
+[[ $VERBOSE == 1 ]] && agent_args+=(-v)
+agent_args+=("$@")
+
+(
+    for _ in $(seq 50); do
+        port_listening && break
+        sleep 0.1
+    done
+    exec env TETRAGON_HOST_ROOT=/host TETRAGON_SOCKET="$TETRAGON_SOCKET" GC_ROOT="$TMP/root" GC_LOGS="$WORK/logs" LD_LIBRARY_PATH="$AGENT_LIBS" \
+        "$AGENT_BIN" "${agent_args[@]}" >"$AGENT_OUT" 2>&1 </dev/null
+) &
+PIDS+=($!)
+
+# Tell the user when the TLS channel is up, or if the agent dies.
+agent_pid=$!
+(
+    for _ in $(seq 600); do
+        if grep -q "connection established with '127.0.0.1:$PORT'" "$AGENT_LOG" 2>/dev/null; then
+            log "agent connected - type CJR commands, e.g. {\"execute\": \"get-time\"}"
+            exit 0
+        fi
+        kill -0 "$agent_pid" 2>/dev/null || { log "agent exited, see $AGENT_LOG and $AGENT_OUT"; exit 0; }
+        sleep 0.2
+    done
+    log "agent has not connected after 120s, see $AGENT_LOG"
+) &
+PIDS+=($!)
+log "agent starting ($AGENT_BIN), log: $AGENT_LOG"
+
+# --- 3. fake aggregator in the foreground --------------------------------------------------
+log "fake aggregator listening on 127.0.0.1:$PORT (Ctrl-C to stop everything)"
+openssl s_server -quiet -accept "127.0.0.1:$PORT" \
+    -cert "$CERTS/test_server_cert.pem" -key "$CERTS/test_server_key.pem" \
+    -CAfile "$CERTS/test_ca.pem" -Verify 1 2> >(grep -v -E '^(depth=|verify return:)' >&2)

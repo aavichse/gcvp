@@ -1,22 +1,62 @@
-use super::Snapshot;
+use super::{inventory, Snapshot};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const TABS: [&str; 5] = ["Policy", "Packages", "Patches", "Instances", "Incidents"];
-const HEADINGS: [&str; 5] = [
+const TABS: [&str; 6] = [
+    "Policy",
+    "Packages",
+    "Patches",
+    "Instances",
+    "Incidents",
+    "eBPF",
+];
+const EBPF_TAB: usize = TABS.len() - 1;
+const HEADINGS: [&str; TABS.len()] = [
     "     #    ASSIGNED PACKAGE     REQUESTED   RESOLUTION",
     " PACKAGE ID          RESULT     VERSION     PATCH ID / ERROR",
     " PATCH ID                           VERSION     WORKER       INSTANCE ID",
     " INSTANCE ID   PATCH ID                           STATUS      SELECTION    WORKER ID   WORKER       CHECKED",
     " TIME UTC  ACTION     PATCH ID                           INSTANCE ID   PID      BINARY",
+    " PATCH ID                               INSTANCES  LAYOUTS  STATE",
 ];
+
+enum Detail {
+    Json(Rc<Value>),
+    Inventory(Vec<inventory::Instance>),
+}
 
 struct Row {
     key: String,
     text: String,
-    detail: Value,
+    detail: Detail,
+}
+
+impl Row {
+    fn json(key: String, text: String, detail: impl Into<Rc<Value>>) -> Self {
+        Self {
+            key,
+            text,
+            detail: Detail::Json(detail.into()),
+        }
+    }
+
+    fn color(&self) -> &'static str {
+        let Detail::Json(detail) = &self.detail else {
+            return "0";
+        };
+        if detail["error"].is_string() || detail["removal_error"].is_string() {
+            return "31";
+        }
+        match field(&detail["report"]["status"]) {
+            "enabled" => "32",
+            "error" | "missing" => "31",
+            "unknown" | "degraded" | "monitoring" | "skipped" => "33",
+            _ => "0",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -29,11 +69,12 @@ fn field(value: &Value) -> &str {
     value.as_str().unwrap_or("-")
 }
 
-fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
+fn rows(snapshot: Snapshot) -> [Vec<Row>; TABS.len()] {
     let mut policy = vec![];
     let mut packages = vec![];
     let mut patches = vec![];
     let mut instances = vec![];
+    let mut ebpf_patches = BTreeMap::<String, Vec<inventory::Instance>>::new();
     let mut selected = HashMap::new();
     for package in &snapshot.packages {
         let name = &package.package_id;
@@ -43,11 +84,11 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
         let label = if let Some(id) = &package.patch_id {
             let worker = field(&detail["worker"]);
             let instance = field(&detail["instance_id"]);
-            patches.push(Row {
-                key: id.clone(),
-                text: format!(" {id:<34.33} {version:<11.10} {worker:<12.11} {instance:.12}"),
-                detail: detail.clone(),
-            });
+            patches.push(Row::json(
+                id.clone(),
+                format!(" {id:<34.33} {version:<11.10} {worker:<12.11} {instance:.12}"),
+                detail.clone(),
+            ));
             format!("resolved   {version:<11.10} {id}")
         } else {
             format!(
@@ -55,11 +96,11 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
                 package.error.as_deref().unwrap_or("unresolved")
             )
         };
-        packages.push(Row {
-            key: name.clone(),
-            text: format!(" {name:<19.18} {label}"),
+        packages.push(Row::json(
+            name.clone(),
+            format!(" {name:<19.18} {label}"),
             detail,
-        });
+        ));
     }
     for (i, name) in snapshot.policy.packages.iter().enumerate() {
         let state = match selected.get(name.as_str()) {
@@ -74,13 +115,14 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
             .get(name)
             .map(String::as_str)
             .unwrap_or("default");
-        policy.push(Row {
-            key: format!("{number}:{name}"),
-            text: format!(" {number:>5}    {name:<20.19} {mode:<11.10} {state}"),
-            detail: json!({"position":number,"package_id":name,"requested_mode":mode,"resolution":state}),
-        });
+        policy.push(Row::json(
+            format!("{number}:{name}"),
+            format!(" {number:>5}    {name:<20.19} {mode:<11.10} {state}"),
+            json!({"position":number,"package_id":name,"requested_mode":mode,"resolution":state}),
+        ));
     }
     for item in snapshot.instances {
+        let item = Rc::new(item);
         let name = field(&item["package_id"]);
         let id = field(&item["instance_id"]);
         let patch = field(&item["patch_id"]);
@@ -98,13 +140,22 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
             .as_u64()
             .map(clock)
             .unwrap_or_else(|| "-".into());
-        instances.push(Row {
-            key: id.to_owned(),
-            text: format!(
+        if worker == "ebpf" {
+            ebpf_patches
+                .entry(patch.to_owned())
+                .or_default()
+                .push(inventory::Instance {
+                    data: Rc::clone(&item),
+                    selection,
+                });
+        }
+        instances.push(Row::json(
+            id.to_owned(),
+            format!(
                 " {id:<13.12} {patch:<34.33} {status:<11} {selection:<12} {worker_id:<11.10} {worker:<12.12} {checked}"
             ),
-            detail: item,
-        });
+            item,
+        ));
     }
     let incidents = snapshot
         .incidents
@@ -123,16 +174,37 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; 5] {
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".into());
             let binary = field(&data["process"]["binary"]);
+            Row::json(
+                field(&data["incident_id"]).to_owned(),
+                format!(" {time:<9} {action:<10} {patch:<34.33} {id:<13.12} {pid:<8} {binary}"),
+                item,
+            )
+        })
+        .collect();
+    let ebpf = ebpf_patches
+        .into_iter()
+        .map(|(patch, mut group)| {
+            group.sort_by_key(|instance| instance.selection != "selected");
+            let count = group.len();
+            let deployments: usize = group
+                .iter()
+                .filter_map(inventory::Instance::deployments)
+                .map(<[Value]>::len)
+                .sum();
+            let state = group[0].status();
+            let state = if group.iter().any(|instance| instance.status() != state) {
+                "mixed"
+            } else {
+                state
+            };
             Row {
-                key: field(&data["incident_id"]).to_owned(),
-                text: format!(
-                    " {time:<9} {action:<10} {patch:<34.33} {id:<13.12} {pid:<8} {binary}"
-                ),
-                detail: item,
+                text: format!(" {patch:<38.38} {count:>9}  {deployments:>7}  {state}"),
+                key: patch,
+                detail: Detail::Inventory(group),
             }
         })
         .collect();
-    [policy, packages, patches, instances, incidents]
+    [policy, packages, patches, instances, incidents, ebpf]
 }
 
 fn clock(time: u64) -> String {
@@ -159,7 +231,7 @@ fn clean(s: &str) -> String {
 
 pub struct App {
     path: String,
-    tabs: [Tab; 5],
+    tabs: [Tab; TABS.len()],
     active: usize,
     scroll: Option<usize>,
     error: Option<String>,
@@ -204,10 +276,30 @@ impl App {
         }
     }
 
+    fn inventory_selection(&self) -> Option<usize> {
+        let tab = &self.tabs[self.active];
+        let Detail::Json(detail) = &tab.rows.get(tab.selected)?.detail else {
+            return None;
+        };
+        let patch = detail["patch_id"].as_str()?;
+        self.tabs[EBPF_TAB]
+            .rows
+            .iter()
+            .position(|row| row.key == patch)
+    }
+
     pub fn key(&mut self, key: u8) {
+        if key == b'i' {
+            if let Some(index) = self.inventory_selection() {
+                self.active = EBPF_TAB;
+                self.tabs[EBPF_TAB].selected = index;
+                self.scroll = Some(0);
+            }
+            return;
+        }
         let tab = &mut self.tabs[self.active];
         match key {
-            b'1'..=b'5' | b'\t' | b'h' => {
+            b'1'..=b'6' | b'\t' | b'h' => {
                 self.active = match key {
                     b'\t' => (self.active + 1) % TABS.len(),
                     b'h' => (self.active + TABS.len() - 1) % TABS.len(),
@@ -266,8 +358,9 @@ impl App {
         }
         if nav.len() > w {
             nav = format!(
-                " {}/5  {}   ({} rows)   Tab to switch views",
+                " {}/{}  {}   ({} rows)   Tab to switch views",
                 self.active + 1,
+                TABS.len(),
                 TABS[self.active],
                 self.tabs[self.active].rows.len()
             );
@@ -280,18 +373,32 @@ impl App {
         let available = height - 6 - usize::from(self.error.is_some());
         if let Some(scroll) = &mut self.scroll {
             let row = &tab.rows[tab.selected];
+            let (label, detail) = match &row.detail {
+                Detail::Json(value) => (
+                    "JSON",
+                    wrap_lines(
+                        serde_json::to_string_pretty(value.as_ref())
+                            .unwrap_or_default()
+                            .lines(),
+                        w,
+                    ),
+                ),
+                Detail::Inventory(group) => (
+                    "INVENTORY",
+                    wrap_lines(inventory::lines(&row.key, group), w),
+                ),
+            };
             line(
                 "36",
                 &format!(
-                    " {} / {} of {}    JSON",
+                    " {} / {} of {}    {label}",
                     TABS[self.active],
                     tab.selected + 1,
                     tab.rows.len()
                 ),
             );
-            let json = clean_json(&row.detail, w);
-            *scroll = (*scroll).min(json.len().saturating_sub(available));
-            for s in json.iter().skip(*scroll).take(available) {
+            *scroll = (*scroll).min(detail.len().saturating_sub(available));
+            for s in detail.iter().skip(*scroll).take(available) {
                 line("0", s);
             }
         } else {
@@ -305,6 +412,7 @@ impl App {
                         " No resolved patches",
                         " No tracked instances",
                         " No enforcement incidents",
+                        " No eBPF patches",
                     ][self.active],
                 );
             }
@@ -315,40 +423,39 @@ impl App {
             for (i, row) in tab.rows.iter().enumerate().skip(start).take(available) {
                 let color = if i == tab.selected {
                     "30;46"
-                } else if row.detail["error"].is_string() || row.detail["removal_error"].is_string()
-                {
-                    "31"
                 } else {
-                    match field(&row.detail["report"]["status"]) {
-                        "enabled" => "32",
-                        "error" | "missing" => "31",
-                        "unknown" | "degraded" | "monitoring" | "skipped" => "33",
-                        _ => "0",
-                    }
+                    row.color()
                 };
                 line(color, &row.text);
             }
         }
         let help = if self.scroll.is_some() {
             " j/k scroll   Esc back   r refresh   q quit"
+        } else if self.active == EBPF_TAB {
+            " 1-6 views  j/k move  Enter inventory  r refresh  q quit"
+        } else if self.inventory_selection().is_some() {
+            " 1-6 views  j/k move  Enter JSON  i eBPF  r reload  q quit"
         } else {
-            " 1-5 views   j/k move   Enter JSON   r refresh   q quit"
+            " 1-6 views   j/k move   Enter JSON   r refresh   q quit"
         };
         out.push_str(&format!("\x1b[J\x1b[{};1H\x1b[1;36m{help}\x1b[0m", height));
         out
     }
 }
 
-fn clean_json(value: &Value, width: usize) -> Vec<String> {
-    serde_json::to_string_pretty(value)
-        .unwrap_or_default()
-        .lines()
-        .flat_map(|line| {
-            clean(line)
-                .as_bytes()
-                .chunks(width)
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+fn wrap_lines(lines: impl IntoIterator<Item = impl AsRef<str>>, width: usize) -> Vec<String> {
+    let mut wrapped = Vec::new();
+    for line in lines {
+        let line = clean(line.as_ref());
+        if line.is_empty() {
+            wrapped.push(line);
+        } else {
+            wrapped.extend(
+                line.as_bytes()
+                    .chunks(width)
+                    .map(|part| String::from_utf8_lossy(part).into_owned()),
+            );
+        }
+    }
+    wrapped
 }

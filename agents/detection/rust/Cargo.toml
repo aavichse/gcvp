@@ -17,6 +17,7 @@ name = "vpcli"
 path = "src/vpcli/main.rs"
 
 [features]
+default = ["native-ebpf"]
 native-ebpf = ["dep:libbpf-rs", "dep:object", "dep:gimli"]
 
 [dependencies]

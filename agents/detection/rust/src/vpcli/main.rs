@@ -1,4 +1,5 @@
 //! Read-only monitor for the detection agent's VP diagnostics socket.
+mod inventory;
 mod terminal;
 mod view;
 
@@ -117,7 +118,7 @@ fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let path = match args.next().as_deref().and_then(|s| s.to_str()) {
         Some("-h" | "--help") => {
-            println!("vpcli [--socket PATH]\n\nRead-only virtual patch monitor. Default: WORK, GC_ROOT, or parent of sbin, then storage/vp.sock.\n1-5 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit");
+            println!("vpcli [--socket PATH]\n\nRead-only virtual patch monitor. Default: WORK, GC_ROOT, or parent of sbin, then storage/vp.sock.\n1-6 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit\n6: eBPF inventory by patch   i: open inventory for the selected patch");
             return Ok(());
         }
         Some("--socket") => PathBuf::from(args.next().context("--socket requires a path")?),
@@ -242,7 +243,93 @@ mod tests {
         app.key(b'\r');
         assert!(app.render(110, 24).contains("vp-incident"));
         app.key(b'\t');
+        assert!(app.render(110, 24).contains("No eBPF patches"));
+        app.key(b'\t');
         assert!(app.render(110, 24).contains("No assigned packages"));
+    }
+
+    #[test]
+    fn ebpf_inventory_groups_revisions_by_patch() {
+        let mut app = view::App::new("vp.sock".into());
+        app.update(Ok(Snapshot {
+            policy: Policy {
+                packages: vec!["A".into(), "B".into()],
+                modes: Default::default(),
+            },
+            packages: serde_json::from_value(json!([
+                {"package_id":"A","patch_id":"A-native","instance_id":"current","worker":"ebpf"}
+            ])).unwrap(),
+            incidents: vec![],
+            instances: vec![
+                json!({"package_id":"A","patch_id":"A-native","instance_id":"retained","worker":"ebpf",
+                       "removal_error":"cleanup pending", "report":{"status":"enabled","extended_info":{"deployments":[]}}}),
+                json!({"package_id":"A","patch_id":"A-native","instance_id":"current","worker":"ebpf",
+                       "version":"1.2.0","mode":"monitor","report":{"status":"monitoring","extended_info":{"deployments":[
+                           {"layout":[],"programs":[{"name":"observe_header","id":142,"type":"Kprobe"}],
+                            "attachments":[{"link_id":351,"program_id":142,"hook":{"type":"uprobe","library":"libz.so.1","symbol":"inflateGetHeader"},
+                                            "device_inode":[2049,184521], "file_offset":67616}],
+                            "maps":[{"id":87,"name":"would_block","type":"PercpuArray","max_entries":1}],
+                            "tail_calls":[{"map":"stages","map_id":88,"index":0,"program":"count_call","program_id":143}],
+                            "counters":{"would_block":0},"counter_errors":{"hits":"read failed\u{1b}[2J"}},
+                           {"layout":[4,16],"counters":{"would_block":28}}
+                       ]}}}),
+                json!({"package_id":"B","patch_id":"B-native","instance_id":"pending","worker":"ebpf","report":null}),
+                json!({"package_id":"C","patch_id":"C-tetragon","instance_id":"external","worker":"tetragon","report":null}),
+            ],
+        }));
+
+        app.key(b'6');
+        let list = app.render(110, 24);
+        assert_eq!(list.matches("A-native").count(), 1);
+        let patch_row = list.lines().find(|line| line.contains("A-native")).unwrap();
+        let counts: Vec<_> = patch_row
+            .split_once("A-native")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .take(2)
+            .collect();
+        assert_eq!(counts, ["2", "2"]);
+        assert!(patch_row.contains("mixed"));
+        assert!(list.contains("B-native") && !list.contains("C-tetragon"));
+        app.key(b'j');
+        app.key(b'\r');
+        assert!(app.render(110, 24).contains("Inventory unavailable"));
+
+        app.key(b'3');
+        app.key(b'i');
+        let detail = app.render(110, 24);
+        for text in [
+            "A-native",
+            "current  [selected]",
+            "Mode monitor",
+            "Layout default",
+            "Program #142",
+            "Link #351",
+            "uprobe libz.so.1:inflateGetHeader",
+            "File offset 0x10820",
+            "Device 2049  Inode 184521",
+            "Map #87",
+            "stages[0]",
+            "would_block  0",
+            "Counter error hits  read failed?[2J",
+        ] {
+            assert!(detail.contains(text), "missing {text} in {detail}");
+        }
+        assert!(!detail.contains("B-native"));
+        for _ in 0..24 {
+            app.key(b'j');
+        }
+        let scrolled = app.render(110, 24);
+        for text in [
+            "Layout [4,16]",
+            "would_block  28",
+            "retained  [other]",
+            "cleanup pending",
+            "No deployments reported",
+        ] {
+            assert!(scrolled.contains(text), "missing {text} in {scrolled}");
+        }
     }
 
     #[tokio::test]
