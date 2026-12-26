@@ -29,7 +29,7 @@ pub(crate) struct Variant {
     pub(crate) worker: String,
     artifact: String,
     #[serde(default, deserialize_with = "deserialize_mode")]
-    pub(crate) mode: Option<crate::command::Mode>,
+    pub(crate) mode: Option<crate::policy::Mode>,
     #[cfg(feature = "native-ebpf")]
     #[serde(default)]
     attach: Vec<crate::ebpf::Hook>,
@@ -58,8 +58,8 @@ pub struct When {
 
 fn deserialize_mode<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<crate::command::Mode>, D::Error> {
-    crate::command::Mode::deserialize(deserializer).map(Some)
+) -> Result<Option<crate::policy::Mode>, D::Error> {
+    crate::policy::Mode::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_when<'de, D: serde::Deserializer<'de>>(
@@ -125,7 +125,7 @@ pub(crate) fn load(root: &Path, id: &str) -> Result<PatchPackage> {
             package
                 .variants
                 .iter()
-                .any(|v| v.mode == Some(crate::command::Mode::Monitor)),
+                .any(|v| v.mode == Some(crate::policy::Mode::Monitor)),
             "mode-aware packages require a monitoring variant"
         );
     }

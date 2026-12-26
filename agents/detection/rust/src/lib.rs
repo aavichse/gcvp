@@ -26,6 +26,7 @@ mod ipc;
 mod package;
 mod patch;
 pub mod poc;
+pub mod policy;
 pub mod tetragon;
 mod tetragon_events;
 mod tetragon_handler;

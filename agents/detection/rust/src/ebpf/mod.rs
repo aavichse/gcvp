@@ -135,7 +135,7 @@ impl Runtime {
             Status::Pending
         } else if errors.is_empty()
             && !reports.is_empty()
-            && self.spec.mode == Some(crate::command::Mode::Monitor)
+            && self.spec.mode == Some(crate::policy::Mode::Monitor)
         {
             Status::Monitoring
         } else if errors.is_empty() && !reports.is_empty() {

@@ -1,36 +1,8 @@
 //! VP CJR commands. The caller owns the incoming strings until the command returns.
 
+pub use crate::policy::{current_policy, Mode, VpPolicy};
 use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr};
-use std::sync::LazyLock;
-use tokio::sync::watch;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    Monitor,
-    Enforce,
-}
-
-#[derive(Debug, Clone, Default, serde::Serialize)]
-pub struct VpPolicy {
-    pub packages: Vec<String>,
-    /// Per-package overrides for manifests with separate mode variants.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub modes: BTreeMap<String, Mode>,
-}
-
-// Keep the latest complete assignment, even while the worker is busy or starting.
-static POLICY: LazyLock<watch::Sender<VpPolicy>> =
-    LazyLock::new(|| watch::Sender::new(VpPolicy::default()));
-
-pub(crate) fn subscribe() -> watch::Receiver<VpPolicy> {
-    POLICY.subscribe()
-}
-
-pub fn current_policy() -> VpPolicy {
-    POLICY.borrow().clone()
-}
 
 /// Replace the process-local policy. An empty list clears the assignment.
 ///
@@ -95,10 +67,5 @@ pub unsafe extern "C" fn da_rust_vp_set_policy_with_modes(
         policy.packages.push(id.to_owned());
     }
 
-    log::info!("Received VP policy: {count} packages");
-    for id in &policy.packages {
-        log::info!("package={}", id.escape_debug());
-    }
-    POLICY.send_replace(policy);
-    true
+    crate::policy::apply_policy(policy).is_ok()
 }

@@ -44,7 +44,7 @@ impl Plan {
             );
         }
         ensure!(
-            marker.is_some() == (spec.mode == Some(crate::command::Mode::Monitor)),
+            marker.is_some() == (spec.mode == Some(crate::policy::Mode::Monitor)),
             "ELF monitoring declaration does not match the requested mode"
         );
         let obj = open(spec)?;

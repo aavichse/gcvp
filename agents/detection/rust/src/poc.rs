@@ -108,7 +108,7 @@ fn run(mut stop_rx: Receiver<()>, vp_dir: std::path::PathBuf) {
             Err(error) => log::error!("native eBPF registration failed: {error:#}"),
         }
         let mut requests = crate::ipc::start(vp_dir.with_file_name("vp.sock"));
-        let mut updates = crate::command::subscribe();
+        let mut updates = crate::policy::subscribe();
         updates.mark_changed();
         if let Some(socket) = std::env::var_os("TETRAGON_SOCKET") {
             let path = std::path::Path::new(&socket);

@@ -2,8 +2,8 @@
 use crate::incident::{Reporter, Target, Targets};
 pub use crate::package::When;
 use crate::{
-    command::{Mode, VpPolicy},
     package,
+    policy::{Mode, VpPolicy},
 };
 use anyhow::{bail, Result};
 use serde::Serialize;
