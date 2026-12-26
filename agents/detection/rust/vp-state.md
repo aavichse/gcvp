@@ -335,7 +335,7 @@ See [PatchManager::process](src/patch.rs#L202).
 
 ### Flow B — Periodic monitoring
 
-Your current working tree has a polling interval of **10 seconds**, configured in [poc.rs:16](src/poc.rs#L16).
+Your current working tree has a polling interval of **10 seconds**, configured in [vp.rs:16](src/vp.rs#L16).
 
 ```text
 Every 10 seconds
@@ -504,6 +504,6 @@ retained events even after a package is withdrawn.
 | [package.rs](src/package.rs) | Loading packages, selecting variants and calculating identity |
 | [patch.rs](src/patch.rs) | Managing instances, applying patches and updating observations |
 | [tetragon_handler.rs](src/tetragon_handler.rs) | Mapping instances to Tetragon and translating statuses |
-| [poc.rs](src/poc.rs) | Background processing and periodic monitoring |
+| [vp.rs](src/vp.rs) | Background processing and periodic monitoring |
 | [grpc/query.rs](src/grpc/query.rs) | Handling typed diagnostic queries |
 | [tests/vp.rs](tests/vp.rs) | Integration tests covering the instance lifecycle |

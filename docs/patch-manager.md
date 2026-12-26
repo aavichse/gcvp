@@ -30,7 +30,7 @@ graph TD
 | Source | Responsibility |
 | --- | --- |
 | [CJR adapter](../agents/detection/rust/src/command.rs) · [gRPC adapter](../agents/detection/rust/src/grpc/service.rs) | Convert each request into a Rust `VpPolicy` |
-| [VP Control](../agents/detection/rust/src/policy.rs) · [worker](../agents/detection/rust/src/poc.rs) | Publish the latest assignment, schedule work and cancel on shutdown |
+| [VP Control](../agents/detection/rust/src/policy.rs) · [worker](../agents/detection/rust/src/vp.rs) | Publish the latest assignment, schedule work and cancel on shutdown |
 | [package.rs](../../agents/detection/rust/src/package.rs) | Validate the local manifest, select a variant and hash the artifact |
 | [patch.rs](../../agents/detection/rust/src/patch.rs) | Own all instances and one handler per worker type |
 | [tetragon_handler.rs](../../agents/detection/rust/src/tetragon_handler.rs) | Render policy YAML and translate inventory into observations |

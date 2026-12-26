@@ -5,7 +5,7 @@ mod common;
 use std::fs;
 use std::time::{Duration, Instant};
 
-use darust::poc::{self, THREAD_NAME, TICK_INTERVAL};
+use darust::vp::{self, THREAD_NAME, TICK_INTERVAL};
 
 /// Number of threads in this process with the POC thread's name (Linux /proc).
 fn poc_threads() -> usize {
@@ -22,12 +22,12 @@ fn start_spawns_named_thread_and_stop_joins_it() {
     common::init_logging();
 
     assert!(darust::da_rust_start());
-    assert!(poc::is_running());
+    assert!(vp::is_running());
     assert_eq!(poc_threads(), 1);
 
     let begin = Instant::now();
     darust::da_rust_stop();
-    assert!(!poc::is_running());
+    assert!(!vp::is_running());
     assert_eq!(poc_threads(), 0, "stop must join the thread");
     assert!(
         begin.elapsed() < TICK_INTERVAL * 2,
@@ -44,10 +44,10 @@ fn every_poc_log_line_has_the_vp_prefix() {
     assert!(darust::da_rust_start());
     darust::da_rust_stop();
 
-    let poc_lines = common::logged("[darust::poc]");
+    let poc_lines = common::logged("[darust::vp]");
     assert!(!poc_lines.is_empty());
     for entry in poc_lines {
-        assert!(entry.line.starts_with("[vp] [darust::poc] "), "{entry:?}");
+        assert!(entry.line.starts_with("[vp] [darust::vp] "), "{entry:?}");
     }
 }
 
@@ -76,7 +76,7 @@ fn start_while_running_is_a_noop() {
     assert!(darust::da_rust_start());
     assert_eq!(poc_threads(), 1);
     darust::da_rust_stop();
-    assert!(!poc::is_running());
+    assert!(!vp::is_running());
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn stop_without_start_and_double_stop_are_safe() {
     assert!(darust::da_rust_start());
     darust::da_rust_stop();
     darust::da_rust_stop();
-    assert!(!poc::is_running());
+    assert!(!vp::is_running());
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn restart_preserves_vp_directory() {
     let marker = common::test_storage().join("vp/existing-package");
     fs::write(&marker, b"package").unwrap();
     assert!(darust::da_rust_start());
-    assert!(poc::is_running());
+    assert!(vp::is_running());
     darust::da_rust_stop();
     assert_eq!(fs::read(marker).unwrap(), b"package");
     assert_eq!(poc_threads(), 0);

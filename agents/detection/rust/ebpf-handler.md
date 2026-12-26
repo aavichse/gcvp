@@ -426,7 +426,7 @@ forgets the instance after inventory confirms it is absent.
 
 ### Updates and recovery
 
-- Use the [manager's existing poll](src/poc.rs) every 10 seconds. Retry
+- Use the [manager's existing poll](src/vp.rs) every 10 seconds. Retry
   transient failures on subsequent polls. Keep permanent configuration
   failures visible until reassignment. A successful inventory with a
   missing handle triggers application only during assignment processing.

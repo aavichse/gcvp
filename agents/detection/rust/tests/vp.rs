@@ -150,7 +150,7 @@ fn send(ids: &[&str]) {
 }
 
 async fn wait_for(message: &str, count: usize) {
-    tokio::time::timeout(darust::poc::TICK_INTERVAL + Duration::from_secs(5), async {
+    tokio::time::timeout(darust::vp::TICK_INTERVAL + Duration::from_secs(5), async {
         while common::logged(message).len() < count {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

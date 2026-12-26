@@ -2,7 +2,7 @@
 //!
 //! C calls the `da_rust_*` entry points declared in `include/da_rust.h`:
 //!   da_rust_init(storage)   configure the package directory and install the `log` bridge into the agent logger (call first)
-//!   da_rust_start()  start the Rust code (see `poc`)
+//!   da_rust_start()  start the Rust code (see `vp`)
 //!   da_rust_stop()   stop it on agent cleanup
 //!
 //! Log with `log::info!`, `log::debug!`, `log::warn!`, `log::error!`. Lines go through the agent's
@@ -25,11 +25,11 @@ pub mod grpc;
 mod incident;
 mod package;
 mod patch;
-pub mod poc;
 pub mod policy;
 pub mod tetragon;
 mod tetragon_events;
 mod tetragon_handler;
+pub mod vp;
 
 /// GLib log levels (GLogLevelFlags) passed to the agent logger.
 pub const G_LOG_LEVEL_CRITICAL: c_int = 1 << 3;
@@ -117,11 +117,11 @@ pub unsafe extern "C" fn da_rust_init(storage: *const c_char) -> bool {
 /// Start the Rust code. Returns false on failure; the agent keeps running without it.
 #[no_mangle]
 pub extern "C" fn da_rust_start() -> bool {
-    poc::start()
+    vp::start()
 }
 
 /// Stop the Rust code. Safe to call when it was never started.
 #[no_mangle]
 pub extern "C" fn da_rust_stop() {
-    poc::stop()
+    vp::stop()
 }

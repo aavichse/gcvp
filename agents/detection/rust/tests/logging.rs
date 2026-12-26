@@ -21,8 +21,8 @@ fn maps_log_levels_to_glib() {
 fn line_format_is_vp_prefix_then_target_then_message() {
     assert_eq!(LOG_PREFIX, "[vp]");
     assert_eq!(
-        format_line("darust::poc", "poc: started"),
-        "[vp] [darust::poc] poc: started"
+        format_line("darust::vp", "poc: started"),
+        "[vp] [darust::vp] poc: started"
     );
 }
 
