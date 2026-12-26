@@ -108,7 +108,8 @@ fn run(mut stop_rx: Receiver<()>, storage: &std::path::Path) {
             Ok(handler) => manager.register(handler),
             Err(error) => log::error!("native eBPF registration failed: {error:#}"),
         }
-        let mut requests = crate::ipc::start(vp_dir.with_file_name("vp.sock"));
+        let (queries, mut requests) = tokio::sync::mpsc::channel(8);
+        crate::grpc::start(storage.join("vp.grpc.sock"), queries);
         let mut updates = crate::policy::subscribe();
         updates.mark_changed();
         if let Some(handler) = crate::tetragon_handler::TetragonHandler::configured(storage) {

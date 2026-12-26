@@ -120,7 +120,15 @@ impl FineGuidanceSensors for Daemon {
         if state.reject_add {
             return Err(Status::failed_precondition("test replacement failed"));
         }
-        let mode = if state.monitor_add { 2 } else { 1 };
+        let mode = if policy["spec"]["uprobes"][0]["selectors"][0]["matchActions"][0]["action"]
+            == "Post"
+        {
+            TracingPolicyMode::TpModeMonitorOnly as i32
+        } else if state.monitor_add {
+            2
+        } else {
+            1
+        };
         state.policies.push(TracingPolicyStatus {
             id: 42,
             name: policy["metadata"]["name"].as_str().unwrap().into(),
@@ -156,21 +164,29 @@ fn latest_report() -> serde_json::Value {
     serde_json::from_str(entry.line.split_once(" report=").unwrap().1).unwrap()
 }
 
-async fn dump(socket: &std::path::Path, command: &str) -> serde_json::Value {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    tokio::time::timeout(Duration::from_secs(3), async {
-        let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
-        stream
-            .write_all(format!("{command}\n").as_bytes())
-            .await
-            .unwrap();
-        let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).await.unwrap();
-        assert_eq!(bytes.last(), Some(&b'\n'));
-        serde_json::from_slice(&bytes).unwrap()
-    })
-    .await
-    .expect("VP diagnostics timed out")
+use darust::grpc::api::{self as vp, vp_control_client::VpControlClient};
+type Client = VpControlClient<tonic::transport::Channel>;
+
+async fn read_packages(client: &mut Client) -> serde_json::Value {
+    serde_json::json!(client
+        .list_packages(vp::ListPackagesRequest {})
+        .await
+        .unwrap()
+        .into_inner())
+}
+async fn read_patches(client: &mut Client) -> serde_json::Value {
+    serde_json::json!(client
+        .list_instances(vp::ListInstancesRequest::default())
+        .await
+        .unwrap()
+        .into_inner())
+}
+async fn read_incidents(client: &mut Client) -> serde_json::Value {
+    serde_json::json!(client
+        .list_incidents(vp::ListIncidentsRequest {})
+        .await
+        .unwrap()
+        .into_inner())
 }
 
 #[tokio::test]
@@ -178,7 +194,8 @@ async fn apply_only_requested_packages_and_rediscover_worker_ids() {
     let dir = tempfile::tempdir().unwrap();
     let storage = CString::new(dir.path().as_os_str().as_encoded_bytes()).unwrap();
     assert!(unsafe { darust::da_rust_init(storage.as_ptr()) });
-    let socket = dir.path().join("daemon.sock");
+    fs::create_dir(dir.path().join("tetragon")).unwrap();
+    let socket = dir.path().join("tetragon/tetragon.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let daemon = Daemon::default();
     let server = FineGuidanceSensorsServer::new(daemon.clone());
@@ -190,8 +207,8 @@ async fn apply_only_requested_packages_and_rediscover_worker_ids() {
             .unwrap();
     });
     // This integration test has its own process and a single-threaded runtime.
-    std::env::set_var("TETRAGON_SOCKET", &socket);
-    std::env::set_var("TETRAGON_HOST_ROOT", "/host");
+    std::env::remove_var("TETRAGON_SOCKET");
+    std::env::remove_var("TETRAGON_HOST_ROOT");
     let root = dir.path().join("vp");
     let id = "CVE-2024-0582";
     let artifact = "apiVersion: cilium.io/v1alpha1\nkind: TracingPolicy\nmetadata: {name: source}\nspec: {kprobes: [], uprobes: [{path: /usr/lib/example.so, symbols: [demo]}]}\n";
@@ -217,20 +234,20 @@ variants:
     fs::write(root.join("CVE-2024-2222/manifest.yaml"), "kind: invalid").unwrap();
     assert!(darust::da_rust_start());
     wait_for("Tracing policies count=0", 1).await;
-    let ipc = dir.path().join("vp.sock");
-    wait_for("VP diagnostics listening", 1).await;
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        fs::metadata(&ipc).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    let _idle = tokio::net::UnixStream::connect(&ipc).await.unwrap();
-    assert_eq!(
-        dump(&ipc, "dump policy").await,
-        serde_json::json!({"policy":{"packages":[]}})
-    );
-    assert!(dump(&ipc, "invalid").await["error"].is_string());
-    assert!(dump(&ipc, &"x".repeat(128)).await["error"].is_string());
+    let endpoint = dir.path().join("vp.grpc.sock");
+    wait_for("VP gRPC listening", 1).await;
+    let mut client = VpControlClient::connect(format!("unix://{}", endpoint.display()))
+        .await
+        .unwrap();
+    assert!(client
+        .get_policy(vp::GetPolicyRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .policy
+        .unwrap()
+        .packages
+        .is_empty());
     send(&[
         "../escape",
         "CVE-2024-3333",
@@ -248,7 +265,7 @@ variants:
         (state.events.clone().unwrap(), name)
     };
     assert_eq!(
-        dump(&ipc, "dump incidents").await["incidents"],
+        read_incidents(&mut client).await["incidents"],
         serde_json::json!([])
     );
     let time = Some(EventTime {
@@ -290,7 +307,7 @@ variants:
     .unwrap();
     let history = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let reply = dump(&ipc, "dump incidents").await;
+            let reply = read_incidents(&mut client).await;
             if reply["incidents"].as_array().unwrap().len() >= 2 {
                 break reply;
             }
@@ -341,18 +358,44 @@ variants:
         assert!(state.policies[0].name.starts_with("gc-vp-cve-2024-0582-"));
         state.unavailable = true;
     }
-    let policy = dump(&ipc, "dump policy").await;
+    let policy = serde_json::json!(client
+        .get_policy(vp::GetPolicyRequest {})
+        .await
+        .unwrap()
+        .into_inner());
     assert_eq!(policy["policy"]["packages"].as_array().unwrap().len(), 6);
-    let packages = dump(&ipc, "dump packages").await;
+    let packages = read_packages(&mut client).await;
     let entries = packages["packages"].as_array().unwrap();
     assert_eq!(entries.len(), 5);
     assert_eq!(entries.iter().filter(|e| e["error"].is_string()).count(), 4);
     let loaded = entries.iter().find(|e| e["package_id"] == id).unwrap();
     assert_eq!(loaded["variant"], "demo");
     assert!(loaded.get("artifact").is_none());
-    let patches = dump(&ipc, "dump patches").await;
-    assert_eq!(patches["patches"].as_array().unwrap().len(), 1);
-    let patch = &patches["patches"][0];
+    let selected = client
+        .list_patches(vp::ListPatchesRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .patches;
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].package_id, id);
+    for (worker, count) in [("ebpf", 0), ("tetragon", 1)] {
+        let filtered = client
+            .list_instances(vp::ListInstancesRequest {
+                worker: Some(worker.into()),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .instances;
+        assert_eq!(filtered.len(), count);
+        if let Some(row) = filtered.first() {
+            assert_eq!(row.selection, "selected");
+        }
+    }
+    let patches = read_patches(&mut client).await;
+    assert_eq!(patches["instances"].as_array().unwrap().len(), 1);
+    let patch = &patches["instances"][0];
     for key in ["instance_id", "package_id", "patch_id", "version", "worker"] {
         assert_eq!(event["data"][key], patch[key]);
     }
@@ -405,32 +448,42 @@ variants:
     wait_for("confirmed removal", 1).await;
     assert!(daemon.0.lock().unwrap().policies.is_empty());
     assert_eq!(
-        dump(&ipc, "dump patches").await,
-        serde_json::json!({"patches":[]})
+        read_patches(&mut client).await,
+        serde_json::json!({"instances":[]})
     );
     assert_eq!(
-        dump(&ipc, "dump packages").await,
+        read_packages(&mut client).await,
         serde_json::json!({"packages":[]})
     );
-    assert_eq!(dump(&ipc, "dump incidents").await, history);
+    assert_eq!(read_incidents(&mut client).await, history);
     assert_eq!(daemon.0.lock().unwrap().get_info_calls, 0);
-    check_capability_selection(&root, &ipc, &daemon).await;
+    check_capability_selection(&root, &mut client, &daemon).await;
     darust::da_rust_stop();
-    assert!(!ipc.exists());
+    assert!(!endpoint.exists());
 }
 
-async fn check_capability_selection(
-    root: &std::path::Path,
-    ipc: &std::path::Path,
-    daemon: &Daemon,
-) {
+async fn check_capability_selection(root: &std::path::Path, client: &mut Client, daemon: &Daemon) {
     let id = "CVE-2024-2961";
+    let enforce = || {
+        let name = CString::new(id).unwrap();
+        assert!(unsafe {
+            darust::command::da_rust_vp_set_policy_with_modes(
+                [name.as_ptr()].as_ptr(),
+                [2].as_ptr(),
+                1,
+            )
+        });
+    };
     let package = root.join(id);
     fs::create_dir_all(package.join("artifacts")).unwrap();
     for (path, contents) in [
         (
             "manifest.yaml",
             include_str!("../../cve-examples/CVE-2024-2961/manifest.yaml"),
+        ),
+        (
+            "artifacts/observe-gconv.yaml",
+            include_str!("../../cve-examples/CVE-2024-2961/artifacts/observe-gconv.yaml"),
         ),
         (
             "artifacts/deny-gconv.yaml",
@@ -445,9 +498,9 @@ async fn check_capability_selection(
     }
 
     daemon.0.lock().unwrap().capability = Some(BoolValue { value: false });
-    send(&[id]);
+    enforce();
     wait_for("patch_id=CVE-2024-2961-deny-gconv", 2).await;
-    let selected = dump(ipc, "dump packages").await;
+    let selected = read_packages(client).await;
     assert_eq!(selected["packages"][0]["variant"], "deny-gconv");
     let original = {
         let state = daemon.0.lock().unwrap();
@@ -462,9 +515,9 @@ async fn check_capability_selection(
             state.capability = None;
             state.capability_unavailable = offline;
         }
-        send(&[id]);
+        enforce();
         wait_for("condition unresolved", index + 1).await;
-        let packages = dump(ipc, "dump packages").await;
+        let packages = read_packages(client).await;
         let error = packages["packages"][0]["error"].as_str().unwrap();
         assert!(error.contains(if offline {
             "capability service offline"
@@ -483,10 +536,10 @@ async fn check_capability_selection(
         state.capability_unavailable = false;
         state.reject_add = true;
     }
-    send(&[id]);
+    enforce();
     wait_for("test replacement failed", 1).await;
     assert_eq!(
-        dump(ipc, "dump packages").await["packages"][0]["variant"],
+        read_packages(client).await["packages"][0]["variant"],
         "override-gconv"
     );
     {
@@ -497,7 +550,7 @@ async fn check_capability_selection(
         state.reject_add = false;
         state.monitor_add = true;
     }
-    send(&[id]);
+    enforce();
     wait_for(r#""status":"monitoring""#, 1).await;
     {
         let mut state = daemon.0.lock().unwrap();
@@ -506,19 +559,82 @@ async fn check_capability_selection(
         assert_eq!(state.policies[0].name, original);
         state.policies[1].mode = 1;
     }
-    send(&[id]);
+    enforce();
     wait_for(&format!("confirmed removal handle={original}"), 1).await;
-    let patches = dump(ipc, "dump patches").await;
-    assert_eq!(patches["patches"].as_array().unwrap().len(), 1);
-    assert_eq!(patches["patches"][0]["variant"], "override-gconv");
-    assert_eq!(patches["patches"][0]["report"]["status"], "enabled");
-    let state = daemon.0.lock().unwrap();
-    assert_eq!(state.get_info_calls, 6);
-    assert_eq!(state.policies.len(), 1);
-    assert_ne!(state.policies[0].name, original);
-    let sent: serde_yaml_ng::Value =
-        serde_yaml_ng::from_str(&state.adds.last().unwrap().yaml).unwrap();
-    let action = &sent["spec"]["uprobes"][0]["selectors"][0]["matchActions"][0];
-    assert_eq!(action["action"], "Override");
-    assert_eq!(action["argError"].as_i64(), Some(6));
+    let patches = read_patches(client).await;
+    assert_eq!(patches["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(patches["instances"][0]["variant"], "override-gconv");
+    assert_eq!(patches["instances"][0]["report"]["status"], "enabled");
+    let enforced = {
+        let state = daemon.0.lock().unwrap();
+        assert_eq!(state.get_info_calls, 6);
+        assert_eq!(state.policies.len(), 1);
+        assert_ne!(state.policies[0].name, original);
+        let sent: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&state.adds.last().unwrap().yaml).unwrap();
+        let action = &sent["spec"]["uprobes"][0]["selectors"][0]["matchActions"][0];
+        assert_eq!(action["action"], "Override");
+        assert_eq!(action["argError"].as_i64(), Some(6));
+        state.policies[0].name.clone()
+    };
+
+    // A gRPC monitor request replaces the enforcing CJR assignment without
+    // probing for register override support.
+    use darust::grpc::api::{Mode, VpPolicy};
+    client
+        .apply_policy(VpPolicy {
+            packages: vec![id.into()],
+            modes: [(id.into(), Mode::Monitor as i32)].into(),
+        })
+        .await
+        .unwrap();
+    wait_for(&format!("confirmed removal handle={enforced}"), 1).await;
+    let patches = read_patches(client).await;
+    assert_eq!(patches["instances"].as_array().unwrap().len(), 1);
+    assert_eq!(patches["instances"][0]["variant"], "observe-gconv");
+    assert_eq!(patches["instances"][0]["report"]["status"], "monitoring");
+    let handle = {
+        let state = daemon.0.lock().unwrap();
+        assert_eq!(state.get_info_calls, 6);
+        assert_eq!(state.policies.len(), 1);
+        state.policies[0].name.clone()
+    };
+    let tx = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            {
+                let state = daemon.0.lock().unwrap();
+                if state
+                    .subscriptions
+                    .last()
+                    .is_some_and(|names| names == std::slice::from_ref(&handle))
+                {
+                    break state.events.clone().unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(Ok(GetEventsResponse {
+        time: Some(EventTime {
+            seconds: 124,
+            nanos: 0,
+        }),
+        event: Some(get_events_response::Event::ProcessUprobe(ProcessUprobe {
+            policy_name: handle,
+            action: KprobeAction::Post as i32,
+            symbol: "gconv".into(),
+            ..Default::default()
+        })),
+    }))
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while read_incidents(client).await["incidents"][0]["data"]["action"] != "monitor" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }

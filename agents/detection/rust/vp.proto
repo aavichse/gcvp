@@ -1,0 +1,103 @@
+syntax = "proto3";
+package vp.v1;
+
+service VpControl {
+  // Replace the complete assignment. Success acknowledges receipt in memory.
+  // The patch manager reconciles packages asynchronously.
+  rpc ApplyPolicy(VpPolicy) returns (ApplyPolicyResponse);
+  rpc GetPolicy(GetPolicyRequest) returns (GetPolicyResponse);
+  rpc ListPackages(ListPackagesRequest) returns (ListPackagesResponse);
+  rpc ListPatches(ListPatchesRequest) returns (ListPatchesResponse);
+  rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
+  rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+}
+
+message VpPolicy {
+  // CVE IDs of locally staged packages. An empty list clears the assignment.
+  repeated string packages = 1;
+  // Optional overrides keyed by an ID in packages.
+  map<string, Mode> modes = 2;
+}
+
+enum Mode {
+  MODE_DEFAULT = 0;
+  MODE_MONITOR = 1;
+  MODE_ENFORCE = 2;
+}
+
+message ApplyPolicyResponse {}
+
+message GetPolicyRequest {}
+message GetPolicyResponse {
+  VpPolicy policy = 1;
+  // Resolution by package ID: pending, resolved or failed.
+  map<string, string> resolution = 2;
+}
+message ListPackagesRequest {}
+message ListPackagesResponse { repeated PackageStatus packages = 1; }
+message ListPatchesRequest {}
+// Only patches selected for successfully resolved packages.
+message ListPatchesResponse { repeated PackageStatus patches = 1; }
+message ListInstancesRequest {
+  // Omit for all workers. Otherwise use an exact worker name.
+  optional string worker = 1;
+}
+message ListInstancesResponse { repeated PatchInstance instances = 1; }
+message ListIncidentsRequest {}
+message ListIncidentsResponse { repeated Incident incidents = 1; }
+
+message PackageStatus {
+  string package_id = 1;
+  optional string error = 2;
+  optional string patch_id = 3;
+  optional string instance_id = 4;
+  optional string version = 5;
+  optional string variant = 6;
+  optional string worker = 7;
+  optional string mode = 8;
+}
+message PatchInstance {
+  string package_id = 1;
+  string patch_id = 2;
+  string instance_id = 3;
+  string version = 4;
+  string variant = 5;
+  string worker = 6;
+  optional string mode = 7;
+  string handle = 8;
+  bool owned = 9;
+  optional string removal_error = 10;
+  InstanceReport report = 11;
+  string selection = 12;
+}
+message InstanceReport {
+  uint64 checked_at_unix = 1;
+  string status = 2;
+  optional string worker_internal_id = 3;
+  optional string error = 4;
+  // Worker-specific JSON, including 64-bit counters.
+  string extended_info = 5;
+}
+message Incident {
+  string event = 1;
+  IncidentData data = 2;
+}
+message IncidentData {
+  string incident_id = 1;
+  string instance_id = 2;
+  string patch_id = 3;
+  string package_id = 4;
+  string version = 5;
+  string worker = 6;
+  uint64 timestamp_unix_ms = 7;
+  string action = 8;
+  ProcessInfo process = 9;
+  ProcessInfo parent = 10;
+  // Worker-specific JSON.
+  string extended_info = 11;
+}
+message ProcessInfo {
+  optional uint32 pid = 1;
+  optional uint32 uid = 2;
+  string binary = 3;
+}

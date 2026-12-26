@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
-# Static library linked into gc-detection-agent (see detection/CMakeLists.txt).
+# Static library linked into gc-detection-agent (see the repository root Makefile).
 # C entry points are declared in include/da_rust.h.
 # staticlib: what the agent links. rlib: lets the integration tests in tests/ use the crate.
 [lib]
@@ -33,6 +33,7 @@ serde_json = "1.0.154"
 serde_yaml_ng = "0.10.0"
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "io-util", "net", "time", "macros", "sync"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 
@@ -46,5 +47,4 @@ tonic-prost-build = "0.14"
 protoc-bin-vendored-linux-x86_64 = "3"
 
 [dev-dependencies]
-tokio-stream = { version = "0.1", features = ["net"] }
 tempfile = "3"

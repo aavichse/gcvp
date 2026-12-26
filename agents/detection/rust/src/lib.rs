@@ -19,10 +19,11 @@ use std::sync::OnceLock;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 pub mod command;
+mod diagnostics;
 #[cfg(feature = "native-ebpf")]
 mod ebpf;
+pub mod grpc;
 mod incident;
-mod ipc;
 mod package;
 mod patch;
 pub mod poc;
@@ -40,7 +41,7 @@ pub const G_LOG_LEVEL_DEBUG: c_int = 1 << 7;
 /// Prefix of every log line from the Rust side.
 pub const LOG_PREFIX: &str = "[vp]";
 
-// Implemented in C (framework/da_rust.c); in `cargo test`, by tests/common.
+// Implemented in C (../main.c); in `cargo test`, by tests/common.
 extern "C" {
     fn da_rust_log_emit(level: c_int, line: *const c_char);
     fn da_rust_log_debug_enabled() -> bool;

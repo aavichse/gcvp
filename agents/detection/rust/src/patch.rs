@@ -199,10 +199,23 @@ pub struct PatchManager {
 }
 
 impl PatchManager {
+    pub(crate) fn resolution(&self, id: &str) -> &'static str {
+        match self.packages.get(id) {
+            Some(Ok(_)) => "resolved",
+            Some(Err(_)) => "failed",
+            None => "pending",
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn dump_packages(&self) -> Value {
-        let packages: Vec<_> = self
-            .packages
+        serde_json::json!({"packages":self.package_rows(false)})
+    }
+
+    pub(crate) fn package_rows(&self, resolved_only: bool) -> Vec<Value> {
+        self.packages
             .iter()
+            .filter(|(_, result)| !resolved_only || result.is_ok())
             .map(|(id, result)| match result {
                 Ok(key) => {
                     let instance = &self.instances[key];
@@ -212,14 +225,35 @@ impl PatchManager {
                 }
                 Err(error) => serde_json::json!({"package_id": id, "error": error}),
             })
-            .collect();
-        serde_json::json!({"packages": packages})
+            .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn dump_patches(&self) -> Value {
-        let mut patches: Vec<_> = self.instances.values().collect();
+        serde_json::json!({"patches":self.instance_rows(None)})
+    }
+
+    pub(crate) fn instance_rows(&self, worker: Option<&str>) -> Vec<Value> {
+        let mut patches: Vec<_> = self
+            .instances
+            .values()
+            .filter(|i| worker.is_none_or(|w| i.spec.worker == w))
+            .collect();
         patches.sort_unstable_by_key(|instance| (&instance.spec.patch_id, &instance.instance_id));
-        serde_json::json!({"patches": patches})
+        patches
+            .into_iter()
+            .map(|instance| {
+                let selection = match self.packages.get(&instance.spec.package_id) {
+                    Some(Ok(key)) if key == &instance.spec.fingerprint => "selected",
+                    Some(Ok(_)) => "other",
+                    _ if instance.removal_error.is_some() => "withdrawn",
+                    _ => "unresolved",
+                };
+                let mut row = serde_json::json!(instance);
+                row["selection"] = Value::from(selection);
+                row
+            })
+            .collect()
     }
 
     /// Registers a handler by worker name, replacing any handler with the same name.

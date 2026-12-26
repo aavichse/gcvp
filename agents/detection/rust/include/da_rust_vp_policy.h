@@ -16,7 +16,7 @@ enum da_vp_mode {
 };
 
 // Each call replaces the entire assignment. True means accepted for processing.
-// Use dump patches to check the observed mode and any removal errors.
+// Use ListInstances to check the observed mode and any removal errors.
 bool da_rust_vp_set_policy(const char *const *packages, size_t count);
 // Pass one byte per package, or NULL to use all package defaults.
 bool da_rust_vp_set_policy_with_modes(const char *const *packages,
