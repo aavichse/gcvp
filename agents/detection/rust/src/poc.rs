@@ -54,7 +54,7 @@ pub fn start() -> bool {
     let (stop_tx, stop_rx) = oneshot::channel();
     match thread::Builder::new()
         .name(THREAD_NAME.to_string())
-        .spawn(move || run(stop_rx, vp_dir))
+        .spawn(move || run(stop_rx, storage))
     {
         Ok(handle) => {
             *worker = Some(Worker { stop_tx, handle });
@@ -88,7 +88,8 @@ pub fn stop() {
 }
 
 /// Run the optional startup probe once. Shutdown cancels even a stalled RPC.
-fn run(mut stop_rx: Receiver<()>, vp_dir: std::path::PathBuf) {
+fn run(mut stop_rx: Receiver<()>, storage: &std::path::Path) {
+    let vp_dir = storage.join("vp");
     log::info!("poc: thread running");
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -110,14 +111,12 @@ fn run(mut stop_rx: Receiver<()>, vp_dir: std::path::PathBuf) {
         let mut requests = crate::ipc::start(vp_dir.with_file_name("vp.sock"));
         let mut updates = crate::policy::subscribe();
         updates.mark_changed();
-        if let Some(socket) = std::env::var_os("TETRAGON_SOCKET") {
-            let path = std::path::Path::new(&socket);
-            manager.register(crate::tetragon_handler::TetragonHandler::new(
-                path.to_owned(),
-            ));
+        if let Some(handler) = crate::tetragon_handler::TetragonHandler::configured(storage) {
+            let path = handler.socket().to_owned();
+            manager.register(handler);
             tokio::select! {
                 _ = &mut stop_rx => return,
-                result = crate::tetragon::probe(path) => {
+                result = crate::tetragon::probe(&path) => {
                     if let Err(err) = result {
                         log::warn!("Tetragon check failed socket={}: {err}", path.display());
                     }

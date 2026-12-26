@@ -279,15 +279,18 @@ impl PatchManager {
                 };
                 instance.observe(observation, checked_at);
             }
-            // Only handles last observed enforcing are eligible for enforcement incidents.
+            // Only subscribe to verified monitor variants or observed enforcement.
             let targets: Targets = self
                 .instances
                 .values()
                 .filter(|i| {
                     i.spec.worker == *worker
-                        && i.report
-                            .as_ref()
-                            .is_some_and(|r| r.observation.status == PatchInstanceStatus::Enabled)
+                        && i.report.as_ref().is_some_and(|r| {
+                            r.observation.status == PatchInstanceStatus::Enabled
+                                || (*worker == "tetragon"
+                                    && i.spec.mode == Some(Mode::Monitor)
+                                    && r.observation.status == PatchInstanceStatus::Monitoring)
+                        })
                 })
                 .map(|i| {
                     (
@@ -298,6 +301,7 @@ impl PatchManager {
                             package_id: i.spec.package_id.clone(),
                             version: i.spec.version.clone(),
                             worker: i.spec.worker.clone(),
+                            monitoring: i.spec.mode == Some(Mode::Monitor) && i.ready(),
                         },
                     )
                 })
@@ -366,6 +370,13 @@ impl PatchManager {
         }
         if supported {
             bail!("no variant conditions matched");
+        }
+        if package
+            .variants
+            .iter()
+            .any(|v| v.mode == mode && v.worker == "tetragon")
+        {
+            bail!("Tetragon unavailable. Start run-tetragon before the agent or set TETRAGON_SOCKET and restart the agent");
         }
         bail!("no variant with a configured handler");
     }

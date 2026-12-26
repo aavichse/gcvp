@@ -16,6 +16,7 @@ fn handlers_share_one_bounded_history_of_outgoing_incidents() {
             patch_id: format!("CVE-2024-1234-{worker}"),
             version: "1".into(),
             worker: worker.into(),
+            monitoring: false,
         };
         sink.report(
             &target,

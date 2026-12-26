@@ -72,3 +72,16 @@ fn leaves_kprobe_policy_unchanged_and_rejects_invalid_paths() {
         assert!(resolve_uprobe_paths(&mut policy, Path::new("/host")).is_err());
     }
 }
+
+#[test]
+fn monitor_rejects_blocking_actions_even_in_return_selectors() {
+    for field in ["matchActions", "matchReturnActions"] {
+        for action in ["Post", "Sigkill", "Override", "Signal"] {
+            let yaml: Value = serde_yaml_ng::from_str(&format!(
+                "kprobes: [{{selectors: [{{{field}: [{{action: {action}}}]}}]}}]"
+            ))
+            .unwrap();
+            assert_eq!(validate_monitor(&yaml).is_ok(), action == "Post");
+        }
+    }
+}

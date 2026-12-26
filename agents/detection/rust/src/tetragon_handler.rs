@@ -9,6 +9,7 @@ use crate::tetragon::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Map};
 use serde_yaml_ng::Value;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 const DOMAIN: &str = "grpc";
@@ -20,12 +21,33 @@ pub struct TetragonHandler {
 }
 
 impl TetragonHandler {
-    pub fn new(socket: PathBuf) -> Self {
+    /// The bundled Docker launcher mounts the host filesystem under /host.
+    /// An explicit socket can point to a native daemon with no mount prefix.
+    pub fn configured(storage: &Path) -> Option<Self> {
+        let (socket, default_root) = match std::env::var_os("TETRAGON_SOCKET") {
+            Some(path) => (PathBuf::from(path), PathBuf::new()),
+            None => {
+                let path = storage.join("tetragon/tetragon.sock");
+                if !path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
+                    return None;
+                }
+                (path, PathBuf::from("/host"))
+            }
+        };
+        let host_root = std::env::var_os("TETRAGON_HOST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or(default_root);
+        Some(Self::new(socket, host_root))
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn new(socket: PathBuf, host_root: PathBuf) -> Self {
         Self {
             socket,
-            host_root: std::env::var_os("TETRAGON_HOST_ROOT")
-                .unwrap_or_default()
-                .into(),
+            host_root,
             client: None,
         }
     }
@@ -62,6 +84,35 @@ fn resolve_uprobe_paths(policy: &mut Value, root: &Path) -> Result<()> {
                 .context("invalid UTF-8 uprobe path")?
                 .to_owned(),
         );
+    }
+    Ok(())
+}
+
+// A manifest label alone does not make a tracing policy non-enforcing.
+// Check actions at every nesting level, including return selectors.
+fn validate_monitor(value: &Value) -> Result<()> {
+    match value {
+        Value::Mapping(fields) => {
+            for (key, child) in fields {
+                if key
+                    .as_str()
+                    .is_some_and(|k| k.eq_ignore_ascii_case("action"))
+                {
+                    ensure!(
+                        child.as_str() == Some("Post"),
+                        "Tetragon monitor variants only allow Post actions"
+                    );
+                }
+                validate_monitor(child)?;
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                validate_monitor(item)?;
+            }
+        }
+        Value::Tagged(tagged) => validate_monitor(&tagged.value)?,
+        _ => {}
     }
     Ok(())
 }
@@ -127,6 +178,9 @@ impl PatchHandler for TetragonHandler {
                 && policy["spec"].is_mapping(),
             "expected host-level TracingPolicy"
         );
+        if spec.mode == Some(crate::policy::Mode::Monitor) {
+            validate_monitor(&policy["spec"])?;
+        }
         resolve_uprobe_paths(&mut policy, &self.host_root)?;
         policy["metadata"]["name"] = Value::String(name.to_owned());
         let yaml = serde_yaml_ng::to_string(&policy)?;

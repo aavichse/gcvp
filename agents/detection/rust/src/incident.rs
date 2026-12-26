@@ -14,6 +14,8 @@ pub struct Target {
     pub package_id: String,
     pub version: String,
     pub worker: String,
+    #[serde(skip)]
+    pub monitoring: bool,
 }
 
 pub type Targets = BTreeMap<String, Target>;
@@ -21,6 +23,7 @@ pub type Targets = BTreeMap<String, Target>;
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    Monitor,
     Kill,
     Override,
     Signal,

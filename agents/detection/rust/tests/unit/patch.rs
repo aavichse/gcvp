@@ -147,3 +147,42 @@ variants:
         .unwrap()
         .contains("ownership"));
 }
+
+#[tokio::test]
+async fn tetragon_examples_default_to_nonblocking_probes() {
+    let root = Path::new("../cve-examples");
+    let mut manager = PatchManager::default();
+    manager.register(crate::tetragon_handler::TetragonHandler::new(
+        "/unused".into(),
+        Default::default(),
+    ));
+    for (id, probe, variant) in [
+        ("CVE-2024-0582", "kprobes", "observe-pbuf-ring"),
+        ("CVE-2024-2961", "uprobes", "observe-gconv"),
+    ] {
+        for requested in [None, Some(Mode::Monitor)] {
+            let spec = manager
+                .select(root, id, requested, &mut SelectionContext::default())
+                .await
+                .unwrap();
+            assert_eq!(spec.mode, Some(Mode::Monitor));
+            assert_eq!(spec.variant, variant);
+            let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&spec.artifact).unwrap();
+            assert_eq!(
+                yaml["spec"][probe][0]["selectors"][0]["matchActions"][0]["action"],
+                "Post"
+            );
+        }
+    }
+    let spec = manager
+        .select(
+            root,
+            "CVE-2024-0582",
+            Some(Mode::Enforce),
+            &mut SelectionContext::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec.variant, "deny-pbuf-ring");
+    assert_eq!(spec.mode, Some(Mode::Enforce));
+}

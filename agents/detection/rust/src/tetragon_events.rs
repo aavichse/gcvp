@@ -34,7 +34,9 @@ async fn consume(socket: &Path, targets: &Targets, reporter: &Reporter) -> Resul
     while let Some(response) = stream.message().await? {
         if let Some((handle, enforcement)) = decode(response) {
             if let Some(target) = targets.get(&handle) {
-                reporter.report(target, enforcement);
+                if target.monitoring == matches!(enforcement.action, Action::Monitor) {
+                    reporter.report(target, enforcement);
+                }
             }
         }
     }
@@ -66,10 +68,10 @@ fn decode(response: GetEventsResponse) -> Option<(String, Enforcement)> {
         .checked_add(u64::try_from(time.nanos).ok()? / 1_000_000)?;
     let (handle, native, source, parent, mut info) = match response.event? {
         Event::ProcessKprobe(e) => {
-            let native = if action(e.action()).is_some() {
-                e.action()
-            } else {
+            let native = if action(e.return_action()).is_some() && action(e.action()).is_none() {
                 e.return_action()
+            } else {
+                e.action()
             };
             (
                 e.policy_name,
@@ -94,7 +96,10 @@ fn decode(response: GetEventsResponse) -> Option<(String, Enforcement)> {
             )
         }
     };
-    let action = action(native)?;
+    let action = match native {
+        KprobeAction::Post => Action::Monitor,
+        _ => action(native)?,
+    };
     info["policy_name"] = json!(handle);
     info["native_action"] = json!(native.as_str_name());
     if let Some(p) = &source {

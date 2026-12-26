@@ -118,8 +118,8 @@ pub(crate) fn load(root: &Path, id: &str) -> Result<PatchPackage> {
             package
                 .variants
                 .iter()
-                .all(|v| v.worker == "ebpf" && v.mode.is_some()),
-            "mode-aware packages require an explicit mode on each native variant"
+                .all(|v| matches!(v.worker.as_str(), "ebpf" | "tetragon") && v.mode.is_some()),
+            "mode-aware packages require an explicit mode on each eBPF or Tetragon variant"
         );
         ensure!(
             package
