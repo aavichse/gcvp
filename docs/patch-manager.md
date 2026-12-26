@@ -10,7 +10,9 @@
 graph TD
     subgraph Agent [gc-detection-agent]
         C["CJR dispatcher"] -->|FFI| R["command.rs"]
-        R -->|VpPolicy| W["Tokio watch channel"]
+        R -->|Direct call| V["VP Control · apply_policy"]
+        S["gRPC server"] -->|Direct call| V
+        V -->|VpPolicy| W["Tokio watch channel"]
         W -->|Policy change| M["PatchManager"]
         T["One-second timer"] -->|Refresh status| M
         M -->|Requested CVE IDs| L["package.rs"]
@@ -20,13 +22,15 @@ graph TD
         H --> G["TetragonClient"]
     end
     A["Aggregator"] -->|vp-set-policy| C
+    RPC["Local client"] -->|ApplyPolicy via vp.grpc.sock| S
     D["CVE packages in storage/vp"] -->|Manifest and artifact| L
     G -->|gRPC over Unix socket| TG["Tetragon daemon"]
 ```
 
 | Source | Responsibility |
 | --- | --- |
-| [command.rs](../../agents/detection/rust/src/command.rs) · [poc.rs](../../agents/detection/rust/src/poc.rs) | Replace the assignment, schedule work and cancel on shutdown |
+| [CJR adapter](../agents/detection/rust/src/command.rs) · [gRPC adapter](../agents/detection/rust/src/grpc/service.rs) | Convert each request into a Rust `VpPolicy` |
+| [VP Control](../agents/detection/rust/src/policy.rs) · [worker](../agents/detection/rust/src/poc.rs) | Publish the latest assignment, schedule work and cancel on shutdown |
 | [package.rs](../../agents/detection/rust/src/package.rs) | Validate the local manifest, select a variant and hash the artifact |
 | [patch.rs](../../agents/detection/rust/src/patch.rs) | Own all instances and one handler per worker type |
 | [tetragon_handler.rs](../../agents/detection/rust/src/tetragon_handler.rs) | Render policy YAML and translate inventory into observations |
@@ -104,6 +108,11 @@ A handle match prevents a duplicate add. It cannot prove ownership or verify loa
 
 ## 3. Assignment and application
 
+CJR calls VP Control directly in process. The [gRPC service](../agents/detection/rust/vp.proto)
+calls the same function. The latest accepted policy from either source wins.
+If the gRPC listener fails to start, the worker logs a warning and continues
+to accept CJR updates. See the [local gRPC example](README.md#apply-a-policy-over-grpc).
+
 ```json
 {"execute":"vp-set-policy","arguments":{"policy":{"packages":["CVE-2024-0582"]}}}
 ```
@@ -112,14 +121,16 @@ A handle match prevents a duplicate add. It cannot prove ownership or verify loa
 sequenceDiagram
     participant A as Aggregator
     participant C as CJR + command.rs
+    participant V as VP Control
     participant M as PatchManager
     participant P as Local package
     participant H as TetragonHandler
     participant T as Tetragon via client
     A->>C: vp-set-policy
-    C->>C: Replace latest VpPolicy
+    C->>V: apply_policy(VpPolicy)
+    V-->>C: Accepted
     C-->>A: Acknowledge receipt
-    M->>M: Read latest assignment
+    M->>V: Read latest assignment via watch channel
     loop Each distinct requested CVE
         M->>P: Read manifest.yaml and selected artifact
         P-->>M: PatchSpec or package error

@@ -258,13 +258,13 @@ bool set_zlib_mode(uint8_t mode) {
 }
 ```
 
-A successful call queues the assignment. The read-only `vpcli` shows requested
-mode in Policy and observed status in Instances. Check `dump packages` for selection
-errors and `dump patches` for observed state. The following `dump policy`
-example requests enforcement.
+A successful call queues the assignment. The TUI (`vp-cli`) shows requested
+mode in Policy and observed status in Instances. Check `ListPackages` for selection
+errors and `ListInstances` for observed state. This excerpt from a `GetPolicy` response
+shows an assignment requesting enforcement.
 
 ```json
-{"policy":{"packages":["CVE-2022-37434"],"modes":{"CVE-2022-37434":"enforce"}}}
+{"policy":{"packages":["CVE-2022-37434"],"modes":{"CVE-2022-37434":"MODE_ENFORCE"}}}
 ```
 
 The trusted monitoring ELF must export

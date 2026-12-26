@@ -45,7 +45,7 @@ The relationship looks like this:
 ```
 
 The manager selects the **first supported variant** within the requested
-mode. [Native packages with modes](ebpf-handler.md#monitoring-and-enforcement)
+mode. Tetragon and [native packages with modes](ebpf-handler.md#monitoring-and-enforcement)
 default to monitoring. A policy update can promote one package to enforcement
 or return it to monitoring. Packages without mode declarations keep their
 original selection order.
@@ -171,13 +171,13 @@ See [tetragon_handler.rs](src/tetragon_handler.rs#L39).
 
 ---
 
-## 4. What an actual snapshot looks like
+## 4. Reading agent state
 
-I ran the existing [Rust integration test](tests/vp.rs) with mock Tetragon and captured the JSON returned through the diagnostics socket.
+The examples below illustrate the data in the TUI with abbreviated test
+fixtures. See the [protobuf schema](vp.proto) for the wire format. In
+particular, the TUI decodes worker-specific JSON in `extended_info`.
 
-These are actual serialized responses from the implementation, using test data. I shortened the package error list for readability.
-
-### A. `dump policy` — What was requested?
+### A. `GetPolicy` — What was requested?
 
 ```json
 {
@@ -194,11 +194,11 @@ These are actual serialized responses from the implementation, using test data. 
 }
 ```
 
-This is the raw desired policy received through `vp-set-policy`.
+This is the raw desired policy most recently accepted through CJR `vp-set-policy` or gRPC `ApplyPolicy`.
 
 It includes duplicates and invalid package IDs because validation happens during package processing.
 
-### B. `dump packages` — What did we resolve?
+### B. `ListPackages` — What did we resolve?
 
 ```json
 {
@@ -228,15 +228,15 @@ Important observations:
 - Duplicate assignments are consolidated.
 - Failed packages are visible.
 - Successful packages contain their selected patch specification.
-- The `instance_id` identifies the selected revision in `dump patches`.
+- The `instance_id` identifies the selected revision in `ListInstances`.
 - Unassigned packages sitting on disk are excluded.
 - Runtime status is absent from this view.
 
-### C. `dump patches` — What instances are we tracking?
+### C. `ListInstances` — What instances are we tracking?
 
 ```json
 {
-  "patches": [
+  "instances": [
     {
       "patch_id": "CVE-2024-0582-demo",
       "instance_id": "3a46979c-5f8b-47cf-bb72-5562e623eb56",
@@ -269,7 +269,7 @@ Important observations:
 
 **This is effectively our instances snapshot.**
 
-There is currently no `dump instances` command. The `dump patches` command serializes the `PatchInstance` collection.
+`ListPatches` returns the selected patches. `ListInstances` includes other tracked revisions as well.
 
 The artifact bytes are intentionally excluded from both dumps.
 
@@ -295,7 +295,7 @@ There are two separate flows in the implementation.
 Triggered when a policy is received.
 
 ```text
-Receive vp-set-policy
+Receive vp-set-policy or ApplyPolicy
          │
          ▼
 Deduplicate package IDs
@@ -431,46 +431,9 @@ The timestamp is refreshed on every observation, while an info-level report is l
 
 ### How to inspect a running agent
 
-From the installed `sbin` directory, as the agent user:
-
-```bash
-sock="${WORK:-..}/storage/vp.sock"
-```
-
-```bash
-echo 'dump policy' | nc -U "$sock" | jq
-```
-
-```bash
-echo 'dump packages' | nc -U "$sock" | jq
-```
-
-```bash
-echo 'dump patches' | nc -U "$sock" | jq
-```
-
-To get a compact instance inventory:
-
-```bash
-echo 'dump patches' | nc -U "$sock" | jq '
-  .patches[] | {
-    package_id,
-    version,
-    variant,
-    worker,
-    patch_id,
-    instance_id,
-    worker_id: .report.worker_internal_id,
-    status: .report.status,
-    mode: (.mode // .report.extended_info.mode),
-    error: .report.error,
-    last_checked: (.report.checked_at_unix | todateiso8601?)
-  }'
-```
-
-These queries return the cached state. They do not trigger a fresh worker inspection. The three commands also run independently, so they do not guarantee a single atomic snapshot.
-
-The socket implementation is in [ipc.rs](src/ipc.rs).
+Use [the gRPC examples](../../../docs/README.md#query-the-agent) to query
+the running agent. Each request reads cached state independently and does
+not trigger a new worker inspection.
 
 ---
 
@@ -523,104 +486,24 @@ This follows from the retention logic in [patch.rs](src/patch.rs#L240), which re
 
 ---
 
-## 9. What I would recommend for a clearer snapshot
+## 9. Selection and observed state
 
-I would introduce a unified `dump snapshot` command with explicit separation between desired packages, resolved patches and observed instances.
-
-For example, the following is a **proposed format**, using abbreviated IDs for readability.
-
-```json
-{
-  "snapshot_at_unix": 1797931822,
-  "summary": {
-    "assigned_packages": 2,
-    "resolved_packages": 1,
-    "failed_packages": 1,
-    "tracked_instances": 2,
-    "enabled_instances": 2,
-    "superseded_instances": 1
-  },
-  "packages": [
-    {
-      "package_id": "CVE-2024-0582",
-      "assigned": true,
-      "resolution": "resolved",
-      "selected_patch_id": "patch-B",
-      "error": null
-    },
-    {
-      "package_id": "CVE-2024-2222",
-      "assigned": true,
-      "resolution": "failed",
-      "selected_patch_id": null,
-      "error": "Invalid manifest"
-    }
-  ],
-  "patches": [
-    {
-      "patch_id": "patch-A",
-      "package_id": "CVE-2024-0582",
-      "version": "1.0.0",
-      "variant": "demo",
-      "worker": "tetragon"
-    },
-    {
-      "patch_id": "patch-B",
-      "package_id": "CVE-2024-0582",
-      "version": "2.0.0",
-      "variant": "demo",
-      "worker": "tetragon"
-    }
-  ],
-  "instances": [
-    {
-      "instance_id": "instance-A",
-      "patch_id": "patch-A",
-      "desired": false,
-      "lifecycle": "superseded",
-      "handle": "gc-vp-cve-2024-0582-old",
-      "worker_internal_id": "42",
-      "status": "enabled",
-      "checked_at_unix": 1797931822,
-      "error": null
-    },
-    {
-      "instance_id": "instance-B",
-      "patch_id": "patch-B",
-      "desired": true,
-      "lifecycle": "current",
-      "handle": "gc-vp-cve-2024-0582-new",
-      "worker_internal_id": "57",
-      "status": "enabled",
-      "checked_at_unix": 1797931822,
-      "error": null
-    }
-  ]
-}
-```
-
-This would allow us to answer three independent questions:
-
-1. **Package** — What did management assign to this agent?
-2. **Patch** — Which implementation did the agent select?
-3. **Instance** — What is actually running on the host, and should it still be running?
-
-The most important improvement would be separating **desired state, lifecycle state and observed runtime state**. An instance can be enabled and healthy from Tetragon's perspective while being obsolete from the agent's perspective.
-
-The current implementation cannot express that distinction directly in an instance report.
-
----
+`GetPolicy` includes resolution for each assigned package. `ListPackages`
+shows package errors and the selected instance. `ListPatches` returns
+successful selections only. Each record in `ListInstances` has a `selection`
+field independent of the observed worker status. The eBPF tab requests
+`ListInstances` with the worker filter set to `ebpf`. `ListIncidents` includes
+retained events even after a package is withdrawn.
 
 ## Relevant source files
 
 | File | Responsibility |
 |---|---|
-| [command.rs](src/command.rs) | Receiving and storing desired policy |
+| [command.rs](src/command.rs) and [gRPC](src/grpc/service.rs) | Translate CJR and gRPC requests into a policy |
+| [policy.rs](src/policy.rs) | Store and publish the latest desired policy |
 | [package.rs](src/package.rs) | Loading packages, selecting variants and calculating identity |
 | [patch.rs](src/patch.rs) | Managing instances, applying patches and updating observations |
 | [tetragon_handler.rs](src/tetragon_handler.rs) | Mapping instances to Tetragon and translating statuses |
 | [poc.rs](src/poc.rs) | Background processing and periodic monitoring |
-| [ipc.rs](src/ipc.rs) | Exposing diagnostic snapshots |
+| [diagnostics.rs](src/diagnostics.rs) | Handling typed diagnostic queries |
 | [tests/vp.rs](tests/vp.rs) | Integration tests covering the instance lifecycle |
-
-**Verification note:** I captured the diagnostic output using the current working-tree implementation. The integration test subsequently timed out because its five-second wait is shorter than your locally modified ten-second polling interval. I verified that the complete test passes using the committed one-second interval in a temporary copy. I left your source files unchanged.
