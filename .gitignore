@@ -1,0 +1,6 @@
+/bin/gc-detection-agent
+/bin/vp-cli
+/bin/run-tetragon
+/bin/storage/
+/agents/detection/cve-examples/CVE-*.tar.gz
+/agents/detection/cve-examples/CVE-*.tar.gz.sig
