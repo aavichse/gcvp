@@ -1,10 +1,12 @@
-//! Read-only monitor for the detection agent's VP diagnostics socket.
+//! VP diagnostics and policy submission.
+mod control;
 mod inventory;
 mod terminal;
 mod view;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use api::vp_control_client::VpControlClient;
+use darust::grpc::api;
 use serde_json::Value;
 use std::env;
 use std::fs::File;
@@ -12,122 +14,147 @@ use std::io::{self, IsTerminal};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use tokio::time::timeout;
+use tonic::transport::{Channel, Endpoint};
 
-#[derive(Deserialize)]
-struct Policy {
-    packages: Vec<String>,
-    #[serde(default)]
-    modes: std::collections::HashMap<String, String>,
+// One RPC result. The renderer never needs a second tab to resolve a row.
+enum Page {
+    Policy(api::GetPolicyResponse),
+    Packages(Vec<api::PackageStatus>),
+    Patches(Vec<api::PackageStatus>),
+    Instances(Vec<Value>),
+    Incidents(Vec<Value>),
 }
 
-#[derive(Deserialize, serde::Serialize)]
-struct Package {
-    package_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    patch_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    instance_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-    #[serde(flatten)]
-    fields: serde_json::Map<String, Value>,
-}
-
-struct Snapshot {
-    policy: Policy,
-    packages: Vec<Package>,
-    instances: Vec<Value>,
-    incidents: Vec<Value>,
-}
-
-async fn request(path: &Path, command: &str) -> Result<Value> {
-    let mut stream = UnixStream::connect(path).await?;
-    stream
-        .write_all(format!("dump {command}\n").as_bytes())
-        .await?;
-    let mut line = Vec::new();
-    BufReader::new(stream.take(16 * 1024 * 1024))
-        .read_until(b'\n', &mut line)
-        .await?;
-    if line.last() != Some(&b'\n') {
-        bail!("incomplete reply or reply over 16 MiB");
-    }
-    let mut reply: Value = serde_json::from_slice(&line)?;
-    if let Some(error) = reply["error"].as_str() {
-        bail!("{error}");
-    }
-    reply
-        .get_mut(command)
-        .map(Value::take)
-        .context("missing response field")
-}
-
-async fn snapshot(path: &Path) -> Result<Snapshot> {
+type Client = VpControlClient<Channel>;
+fn connect(path: &Path) -> Result<(Client, Option<File>)> {
     // Installed build artifacts can exceed the Linux Unix socket pathname limit.
-    let directory;
+    let mut directory = None;
     let short;
     let path = if path.as_os_str().len() >= 108 {
-        directory = File::open(path.parent().context("missing socket directory")?)?;
-        short = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+        let dir = File::open(path.parent().context("missing socket directory")?)?;
+        short = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()))
             .join(path.file_name().context("missing socket name")?);
+        directory = Some(dir);
         &short
     } else {
         path
     };
-    let (policy, packages, patches, incidents) = tokio::try_join!(
-        request(path, "policy"),
-        request(path, "packages"),
-        request(path, "patches"),
-        request(path, "incidents")
-    )?;
-    let instances: Vec<Value> = serde_json::from_value(patches)?;
-    for item in &instances {
-        if !["package_id", "patch_id", "instance_id"]
-            .iter()
-            .all(|key| item[*key].is_string())
-        {
-            bail!("invalid patch instance");
+    let address = format!("unix://{}", path.to_str().context("non-UTF-8 gRPC socket")?);
+    let channel = Endpoint::from_shared(address)?.connect_lazy();
+    Ok((
+        Client::new(channel).max_decoding_message_size(16 * 1024 * 1024),
+        directory,
+    ))
+}
+
+async fn fetch(client: &mut Client, tab: usize) -> Result<Page> {
+    Ok(match tab {
+        0 => Page::Policy(
+            client
+                .get_policy(api::GetPolicyRequest {})
+                .await?
+                .into_inner(),
+        ),
+        1 => Page::Packages(
+            client
+                .list_packages(api::ListPackagesRequest {})
+                .await?
+                .into_inner()
+                .packages,
+        ),
+        2 => Page::Patches(
+            client
+                .list_patches(api::ListPatchesRequest {})
+                .await?
+                .into_inner()
+                .patches,
+        ),
+        3 | 5 => {
+            let worker = (tab == 5).then(|| "ebpf".to_owned());
+            let instances = client
+                .list_instances(api::ListInstancesRequest { worker })
+                .await?
+                .into_inner()
+                .instances;
+            Page::Instances(
+                instances
+                    .into_iter()
+                    .map(serde_json::to_value)
+                    .collect::<Result<_, _>>()?,
+            )
         }
-    }
-    Ok(Snapshot {
-        policy: serde_json::from_value(policy)?,
-        packages: serde_json::from_value(packages)?,
-        instances,
-        incidents: serde_json::from_value(incidents)?,
+        4 => Page::Incidents(
+            client
+                .list_incidents(api::ListIncidentsRequest {})
+                .await?
+                .into_inner()
+                .incidents
+                .into_iter()
+                .map(serde_json::to_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        _ => bail!("unknown tab"),
     })
 }
 
 fn default_socket() -> Result<PathBuf> {
     for key in ["WORK", "GC_ROOT"] {
         if let Some(root) = env::var_os(key).filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(root).join("storage/vp.sock"));
+            return Ok(PathBuf::from(root).join("storage/vp.grpc.sock"));
         }
     }
-    let exe = env::current_exe()?;
-    Ok(exe
+    Ok(socket_for_executable(&env::current_exe()?))
+}
+
+fn socket_for_executable(exe: &Path) -> PathBuf {
+    // Installed agents use <root>/sbin. The standalone daemon defaults to ./storage.
+    let root = exe
         .parent()
+        .filter(|dir| dir.ends_with("sbin"))
         .and_then(Path::parent)
-        .context("missing agent root")?
-        .join("storage/vp.sock"))
+        .unwrap_or_else(|| Path::new("."));
+    root.join("storage/vp.grpc.sock")
+}
+
+enum Job {
+    Refresh(usize, u64),
+    Load,
+    Apply(control::VpPolicy),
+}
+
+enum Update {
+    Page(usize, u64, Result<Page>),
+    Preview(Result<control::VpPolicy>),
+    Applied(Result<()>),
 }
 
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
-    let path = match args.next().as_deref().and_then(|s| s.to_str()) {
-        Some("-h" | "--help") => {
-            println!("vpcli [--socket PATH]\n\nRead-only virtual patch monitor. Default: WORK, GC_ROOT, or parent of sbin, then storage/vp.sock.\n1-6 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit\n6: eBPF inventory by patch   i: open inventory for the selected patch");
-            return Ok(());
+    let mut socket = None;
+    let mut policy = PathBuf::from("policy.json");
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("-h" | "--help") => {
+                println!("vp-cli [--socket PATH] [--policy FILE]\n\nDefault socket: $WORK/storage/vp.grpc.sock, then $GC_ROOT/storage/vp.grpc.sock, then ./storage/vp.grpc.sock (installed sbin uses its parent).\n1-6 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit\n1: p previews policy.json (or --policy FILE), y sends via gRPC\n6: eBPF inventory by patch   i: open inventory for the selected patch");
+                return Ok(());
+            }
+            Some("--socket") => {
+                socket = Some(PathBuf::from(
+                    args.next().context("--socket requires a path")?,
+                ))
+            }
+            Some("--policy") => {
+                policy = PathBuf::from(args.next().context("--policy requires a file")?)
+            }
+            _ => bail!("usage: vp-cli [--socket PATH] [--policy FILE]"),
         }
-        Some("--socket") => PathBuf::from(args.next().context("--socket requires a path")?),
-        None => default_socket()?,
-        _ => bail!("usage: vpcli [--socket PATH]"),
-    };
-    if args.next().is_some() {
-        bail!("usage: vpcli [--socket PATH]");
     }
+    let path = match socket {
+        Some(path) => path,
+        None => default_socket()?,
+    };
+
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("vpcli needs an interactive terminal");
     }
@@ -136,20 +163,46 @@ fn main() -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let (refresh, requests) = std::sync::mpsc::sync_channel(1);
+    let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let (results, updates) = std::sync::mpsc::channel();
     let mut app = view::App::new(path.display().to_string());
+    app.policy_file = policy.display().to_string();
+    // Keep the directory descriptor alive for reconnects through /proc/self/fd.
+    let (mut client, directory) = {
+        let _guard = runtime.enter();
+        connect(&path)?
+    };
     std::thread::spawn(move || {
-        while requests.recv().is_ok() {
-            let result = runtime.block_on(async {
-                timeout(Duration::from_secs(5), snapshot(&path))
-                    .await
-                    .context("IPC timeout")?
-            });
-            if results.send(result).is_err() {
-                break;
+        let _directory = directory;
+        let deadline = Duration::from_secs(5);
+        runtime.block_on(async {
+            let mut next = requests.recv().await;
+            while let Some(job) = next {
+                let result = match job {
+                    Job::Refresh(tab, generation) => {
+                        // A new tab or policy operation supersedes a slow read.
+                        tokio::select! {
+                            job = requests.recv() => {
+                                next = job;
+                                continue;
+                            }
+                            result = timeout(deadline, fetch(&mut client,tab)) => {
+                                Update::Page(tab,generation,result.context("gRPC timeout").and_then(|page|page))
+                            }
+                        }
+                    }
+                    Job::Load => Update::Preview(control::load(&policy)
+                        .with_context(|| format!("Cannot load {}", policy.display()))),
+                    Job::Apply(draft) => Update::Applied(
+                        timeout(deadline,client.apply_policy(draft)).await
+                            .context("Apply timed out. Check policy before retrying")
+                            .and_then(|response| response.map(|_|()).map_err(Into::into))
+                    ),
+                };
+                if results.send(result).is_err(){break;}
+                next=requests.recv().await;
             }
-        }
+        });
     });
     terminal::run(&mut app, refresh, updates)
 }
@@ -160,23 +213,46 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn socket_defaults_match_standalone_and_installed_layouts() {
+        assert_eq!(
+            socket_for_executable(Path::new("/repo/agents/detection/vp-cli")),
+            Path::new("./storage/vp.grpc.sock")
+        );
+        assert_eq!(
+            socket_for_executable(Path::new("/opt/agent/sbin/vpcli")),
+            Path::new("/opt/agent/storage/vp.grpc.sock")
+        );
+    }
+
+    #[test]
     fn views_distinguish_desired_and_observed_state() {
-        let mut app = view::App::new("vp.sock".into());
-        app.update(Ok(Snapshot {
-            policy: Policy { packages: vec!["A".into(),"A".into(),"B".into(),"C".into()],
-            modes: [("A".to_string(),"enforce".to_string())].into() },
-            packages: serde_json::from_value(json!([
+        let mut app = view::App::new("vp.grpc.sock".into());
+        app.set_page(
+            0,
+            Ok(Page::Policy(api::GetPolicyResponse {
+                policy: Some(api::VpPolicy {
+                    packages: vec!["A".into(), "A".into(), "B".into(), "C".into()],
+                    modes: [("A".to_string(), api::Mode::Enforce as i32)].into(),
+                }),
+                resolution: [
+                    ("A".into(), "resolved".into()),
+                    ("B".into(), "failed".into()),
+                ]
+                .into(),
+            })),
+        );
+        let packages: Vec<api::PackageStatus>=serde_json::from_value(json!([
                 {"package_id":"A","patch_id":"A-demo","instance_id":"v2","version":"2","variant":"demo","worker":"tetragon"},
                 {"package_id":"B","error":"bad manifest\u{1b}[2J"}
-            ])).unwrap(),
-            incidents: vec![],
-            instances: vec![
-                json!({"package_id":"A","patch_id":"A-demo","instance_id":"v1","report":{"status":"monitoring"}}),
-                json!({"package_id":"A","patch_id":"A-demo","instance_id":"v2","report":{"status":"enabled","worker_internal_id":"42"}}),
-                json!({"package_id":"B","patch_id":"B-demo","instance_id":"old","report":null}),
-                json!({"package_id":"D","patch_id":"D-demo","instance_id":"waiting","removal_error":"offline","report":null})
-            ],
-        }));
+            ])).unwrap();
+        app.set_page(2, Ok(Page::Patches(vec![packages[0].clone()])));
+        app.set_page(1, Ok(Page::Packages(packages)));
+        app.set_page(3,Ok(Page::Instances(vec![
+                json!({"selection":"other","package_id":"A","patch_id":"A-demo","instance_id":"v1","report":{"status":"monitoring"}}),
+                json!({"selection":"selected","package_id":"A","patch_id":"A-demo","instance_id":"v2","report":{"status":"enabled","worker_internal_id":"42"}}),
+                json!({"selection":"unresolved","package_id":"B","patch_id":"B-demo","instance_id":"old","report":null}),
+                json!({"selection":"withdrawn","package_id":"D","patch_id":"D-demo","instance_id":"waiting","removal_error":"offline","report":null})
+            ])));
         let policy = app.render(100, 24);
         assert_eq!(policy.matches("resolved").count(), 2);
         assert!(policy.contains("pending"));
@@ -204,37 +280,26 @@ mod tests {
         }
         app.key(b'j');
         app.key(b'\r');
-        app.update(Err(anyhow::anyhow!("disconnected")));
+        app.set_page(3, Err(anyhow::anyhow!("disconnected")));
         let detail = app.render(100, 24);
         assert!(detail.contains("STALE") && detail.contains("worker_internal_id"));
-        app.update(Ok(Snapshot {
-            policy: Policy {
-                packages: vec![],
-                modes: Default::default(),
-            },
-            packages: vec![],
-            incidents: vec![],
-            instances: vec![],
-        }));
+        app.set_page(3, Ok(Page::Instances(vec![])));
         assert!(app.render(100, 24).contains("No tracked instances"));
         assert!(app.render(0, 0).contains("resize"));
     }
 
     #[test]
     fn fifth_tab_shows_the_incident_payload_even_after_withdrawal() {
-        let mut app = view::App::new("vp.sock".into());
-        app.update(Ok(Snapshot {
-            policy: Policy {
-                packages: vec![],
-                modes: Default::default(),
-            },
-            packages: vec![],
-            instances: vec![],
-            incidents: vec![json!({"event":"vp-incident","data":{
+        let mut app = view::App::new("vp.grpc.sock".into());
+        app.set_page(0, Ok(Page::Policy(Default::default())));
+        app.set_page(5, Ok(Page::Instances(vec![])));
+        app.set_page(
+            4,
+            Ok(Page::Incidents(vec![json!({"event":"vp-incident","data":{
                 "incident_id":"event1", "instance_id":"instance1", "patch_id":"A-demo",
                 "timestamp_unix_ms":123456, "action":"kill", "process":{"pid":23,"binary":"iconv"}
-            }})],
-        }));
+            }})])),
+        );
         app.key(b'5');
         let rows = app.render(110, 24);
         for field in ["00:02:03", "kill", "A-demo", "instance1", "23", "iconv"] {
@@ -250,20 +315,20 @@ mod tests {
 
     #[test]
     fn ebpf_inventory_groups_revisions_by_patch() {
-        let mut app = view::App::new("vp.sock".into());
-        app.update(Ok(Snapshot {
-            policy: Policy {
-                packages: vec!["A".into(), "B".into()],
-                modes: Default::default(),
-            },
-            packages: serde_json::from_value(json!([
-                {"package_id":"A","patch_id":"A-native","instance_id":"current","worker":"ebpf"}
-            ])).unwrap(),
-            incidents: vec![],
-            instances: vec![
-                json!({"package_id":"A","patch_id":"A-native","instance_id":"retained","worker":"ebpf",
+        let mut app = view::App::new("vp.grpc.sock".into());
+        app.set_page(
+            2,
+            Ok(Page::Patches(
+                serde_json::from_value(json!([
+                    {"package_id":"A","patch_id":"A-native","instance_id":"current","worker":"ebpf"}
+                ]))
+                .unwrap(),
+            )),
+        );
+        app.set_page(5,Ok(Page::Instances(vec![
+                json!({"package_id":"A","patch_id":"A-native","selection":"other","instance_id":"retained","worker":"ebpf",
                        "removal_error":"cleanup pending", "report":{"status":"enabled","extended_info":{"deployments":[]}}}),
-                json!({"package_id":"A","patch_id":"A-native","instance_id":"current","worker":"ebpf",
+                json!({"package_id":"A","patch_id":"A-native","selection":"selected","instance_id":"current","worker":"ebpf",
                        "version":"1.2.0","mode":"monitor","report":{"status":"monitoring","extended_info":{"deployments":[
                            {"layout":[],"programs":[{"name":"observe_header","id":142,"type":"Kprobe"}],
                             "attachments":[{"link_id":351,"program_id":142,"hook":{"type":"uprobe","library":"libz.so.1","symbol":"inflateGetHeader"},
@@ -275,8 +340,7 @@ mod tests {
                        ]}}}),
                 json!({"package_id":"B","patch_id":"B-native","instance_id":"pending","worker":"ebpf","report":null}),
                 json!({"package_id":"C","patch_id":"C-tetragon","instance_id":"external","worker":"tetragon","report":null}),
-            ],
-        }));
+            ])));
 
         app.key(b'6');
         let list = app.render(110, 24);
@@ -332,41 +396,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn reads_one_command_per_connection() {
-        use tokio::net::UnixListener;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vp.sock");
-        let listener = UnixListener::bind(&path).unwrap();
-        let server = async {
-            for _ in 0..4 {
-                let (mut client, _) = listener.accept().await.unwrap();
-                let mut command = String::new();
-                BufReader::new(&mut client)
-                    .read_line(&mut command)
-                    .await
-                    .unwrap();
-                let reply = match command.as_str() {
-                    "dump policy\n" => json!({"policy":{"packages":["A"]}}),
-                    "dump packages\n" => {
-                        json!({"packages":[{"package_id":"A","patch_id":"A-demo","instance_id":"X"}]})
-                    }
-                    "dump incidents\n" => json!({"incidents":[]}),
-                    "dump patches\n" => {
-                        json!({"patches":[{"package_id":"A","patch_id":"A-demo","instance_id":"X","report":null}]})
-                    }
-                    _ => panic!("unexpected command"),
-                };
-                client
-                    .write_all(format!("{reply}\n").as_bytes())
-                    .await
-                    .unwrap();
-            }
-        };
-        let (result, ()) = tokio::join!(snapshot(&path), server);
-        let data = result.unwrap();
-        assert_eq!(data.policy.packages, ["A"]);
-        assert_eq!(data.packages[0].instance_id.as_deref(), Some("X"));
-        assert_eq!(data.instances[0]["instance_id"], "X");
+    #[test]
+    fn discard_old_responses_after_navigation() {
+        let mut app = view::App::new("vp.grpc.sock".into());
+        app.key(b'2');
+        app.key(b'1');
+        app.receive(Update::Page(0, 0, Err(anyhow::anyhow!("obsolete"))));
+        assert!(!app.render(100, 24).contains("obsolete"));
     }
 }

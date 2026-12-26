@@ -1,10 +1,10 @@
 //! Linux terminal adapter. Keep signal handlers and termios changes out of the renderer.
-use super::{view::App, Snapshot};
+use super::{view::App, Job, Update};
 use anyhow::Result;
 use std::io::{self, Read, Write};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{Receiver, SyncSender},
+    mpsc::Receiver,
 };
 use std::time::{Duration, Instant};
 
@@ -65,12 +65,13 @@ fn size() -> (usize, usize) {
 
 pub fn run(
     app: &mut App,
-    refresh: SyncSender<()>,
-    updates: Receiver<Result<Snapshot>>,
+    requests: tokio::sync::mpsc::UnboundedSender<Job>,
+    updates: Receiver<Update>,
 ) -> Result<()> {
     let _guard = Terminal::enter()?;
     let mut next = Instant::now();
     let mut busy = false;
+    let mut requested = None;
     let mut last = (0, 0);
     let mut dirty = true;
     let mut input = libc::pollfd {
@@ -81,13 +82,27 @@ pub fn run(
     let mut escape = 0;
     while !STOP.load(Ordering::Relaxed) {
         if let Ok(result) = updates.try_recv() {
-            app.update(result);
+            if matches!(&result, Update::Page(_,generation,_) if *generation!=app.generation) {
+                continue;
+            }
             busy = false;
             next = Instant::now() + Duration::from_secs(2);
+            if matches!(result, Update::Applied(_)) {
+                next = Instant::now();
+            }
+            app.receive(result);
             dirty = true;
         }
-        if !busy && Instant::now() >= next {
-            refresh.send(())?;
+        if app.pending.is_some()
+            || requested != Some(app.generation)
+            || (!busy && Instant::now() >= next)
+        {
+            requested = Some(app.generation);
+            let job = app
+                .pending
+                .take()
+                .unwrap_or(Job::Refresh(app.active, app.generation));
+            requests.send(job)?;
             busy = true;
         }
         let dims = size();

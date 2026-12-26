@@ -1,7 +1,7 @@
-use super::{inventory, Snapshot};
+use super::{control, inventory, Job, Page, Update};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -63,75 +63,75 @@ impl Row {
 struct Tab {
     rows: Vec<Row>,
     selected: usize,
+    error: Option<String>,
+    last: Option<String>,
 }
 
 fn field(value: &Value) -> &str {
     value.as_str().unwrap_or("-")
 }
 
-fn rows(snapshot: Snapshot) -> [Vec<Row>; TABS.len()] {
-    let mut policy = vec![];
-    let mut packages = vec![];
-    let mut patches = vec![];
+fn rows(page: Page, tab: usize) -> Vec<Row> {
+    let items = match page {
+        Page::Policy(reply) => {
+            let policy = reply.policy.unwrap_or_default();
+            return policy.packages.iter().enumerate().map(|(i,name)| {
+                let number=i+1;
+                let state=reply.resolution.get(name).map(String::as_str).unwrap_or("pending");
+                let mode=control::mode(&policy,name);
+                Row::json(format!("{number}:{name}"),format!(" {number:>5}    {name:<20.19} {mode:<11.10} {state}"),
+                   json!({"position":number,"package_id":name,"requested_mode":mode,"resolution":state}))
+            }).collect();
+        }
+        Page::Packages(packages) => {
+            return packages
+                .into_iter()
+                .map(|package| {
+                    let name = &package.package_id;
+                    let version = package.version.as_deref().unwrap_or("-");
+                    let label = if let Some(id) = &package.patch_id {
+                        format!("resolved   {version:<11.10} {id}")
+                    } else {
+                        format!(
+                            "failed     -           {}",
+                            package.error.as_deref().unwrap_or("unresolved")
+                        )
+                    };
+                    Row::json(
+                        name.clone(),
+                        format!(" {name:<19.18} {label}"),
+                        json!(package),
+                    )
+                })
+                .collect()
+        }
+        Page::Patches(patches) => {
+            return patches
+                .into_iter()
+                .map(|p| {
+                    let id = p.patch_id.as_deref().unwrap_or("-");
+                    let version = p.version.as_deref().unwrap_or("-");
+                    let worker = p.worker.as_deref().unwrap_or("-");
+                    let instance = p.instance_id.as_deref().unwrap_or("-");
+                    Row::json(
+                        id.into(),
+                        format!(" {id:<34.33} {version:<11.10} {worker:<12.11} {instance:.12}"),
+                        json!(p),
+                    )
+                })
+                .collect()
+        }
+        Page::Incidents(items) => return incident_rows(items),
+        Page::Instances(items) => items,
+    };
     let mut instances = vec![];
     let mut ebpf_patches = BTreeMap::<String, Vec<inventory::Instance>>::new();
-    let mut selected = HashMap::new();
-    for package in &snapshot.packages {
-        let name = &package.package_id;
-        selected.insert(name.as_str(), package.instance_id.as_deref());
-        let version = package.fields.get("version").map(field).unwrap_or("-");
-        let detail = json!(package);
-        let label = if let Some(id) = &package.patch_id {
-            let worker = field(&detail["worker"]);
-            let instance = field(&detail["instance_id"]);
-            patches.push(Row::json(
-                id.clone(),
-                format!(" {id:<34.33} {version:<11.10} {worker:<12.11} {instance:.12}"),
-                detail.clone(),
-            ));
-            format!("resolved   {version:<11.10} {id}")
-        } else {
-            format!(
-                "failed     -           {}",
-                package.error.as_deref().unwrap_or("unresolved")
-            )
-        };
-        packages.push(Row::json(
-            name.clone(),
-            format!(" {name:<19.18} {label}"),
-            detail,
-        ));
-    }
-    for (i, name) in snapshot.policy.packages.iter().enumerate() {
-        let state = match selected.get(name.as_str()) {
-            Some(Some(_)) => "resolved",
-            Some(None) => "failed",
-            None => "pending",
-        };
-        let number = i + 1;
-        let mode = snapshot
-            .policy
-            .modes
-            .get(name)
-            .map(String::as_str)
-            .unwrap_or("default");
-        policy.push(Row::json(
-            format!("{number}:{name}"),
-            format!(" {number:>5}    {name:<20.19} {mode:<11.10} {state}"),
-            json!({"position":number,"package_id":name,"requested_mode":mode,"resolution":state}),
-        ));
-    }
-    for item in snapshot.instances {
+    for item in items {
         let item = Rc::new(item);
-        let name = field(&item["package_id"]);
+
         let id = field(&item["instance_id"]);
         let patch = field(&item["patch_id"]);
-        let selection = match selected.get(name) {
-            Some(Some(current)) if *current == id => "selected",
-            Some(Some(_)) => "other",
-            _ if item["removal_error"].is_string() => "withdrawn",
-            _ => "unresolved",
-        };
+        let selection = field(&item["selection"]);
         let report = &item["report"];
         let status = report["status"].as_str().unwrap_or("pending");
         let worker_id = field(&report["worker_internal_id"]);
@@ -140,14 +140,15 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; TABS.len()] {
             .as_u64()
             .map(clock)
             .unwrap_or_else(|| "-".into());
-        if worker == "ebpf" {
+        if tab == EBPF_TAB && worker == "ebpf" {
             ebpf_patches
                 .entry(patch.to_owned())
                 .or_default()
                 .push(inventory::Instance {
                     data: Rc::clone(&item),
-                    selection,
+                    selection: selection.into(),
                 });
+            continue;
         }
         instances.push(Row::json(
             id.to_owned(),
@@ -157,31 +158,10 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; TABS.len()] {
             item,
         ));
     }
-    let incidents = snapshot
-        .incidents
-        .into_iter()
-        .map(|item| {
-            let data = &item["data"];
-            let time = data["timestamp_unix_ms"]
-                .as_u64()
-                .map(|ms| clock(ms / 1000))
-                .unwrap_or_default();
-            let action = field(&data["action"]);
-            let patch = field(&data["patch_id"]);
-            let id = field(&data["instance_id"]);
-            let pid = data["process"]["pid"]
-                .as_u64()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| "-".into());
-            let binary = field(&data["process"]["binary"]);
-            Row::json(
-                field(&data["incident_id"]).to_owned(),
-                format!(" {time:<9} {action:<10} {patch:<34.33} {id:<13.12} {pid:<8} {binary}"),
-                item,
-            )
-        })
-        .collect();
-    let ebpf = ebpf_patches
+    if tab != EBPF_TAB {
+        return instances;
+    }
+    ebpf_patches
         .into_iter()
         .map(|(patch, mut group)| {
             group.sort_by_key(|instance| instance.selection != "selected");
@@ -203,8 +183,33 @@ fn rows(snapshot: Snapshot) -> [Vec<Row>; TABS.len()] {
                 detail: Detail::Inventory(group),
             }
         })
-        .collect();
-    [policy, packages, patches, instances, incidents, ebpf]
+        .collect()
+}
+
+fn incident_rows(items: Vec<Value>) -> Vec<Row> {
+    items
+        .into_iter()
+        .map(|item| {
+            let data = &item["data"];
+            let time = data["timestamp_unix_ms"]
+                .as_u64()
+                .map(|ms| clock(ms / 1000))
+                .unwrap_or_default();
+            let action = field(&data["action"]);
+            let patch = field(&data["patch_id"]);
+            let id = field(&data["instance_id"]);
+            let pid = data["process"]["pid"]
+                .as_u64()
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "-".into());
+            let binary = field(&data["process"]["binary"]);
+            Row::json(
+                field(&data["incident_id"]).to_owned(),
+                format!(" {time:<9} {action:<10} {patch:<34.33} {id:<13.12} {pid:<8} {binary}"),
+                item,
+            )
+        })
+        .collect()
 }
 
 fn clock(time: u64) -> String {
@@ -216,7 +221,7 @@ fn clock(time: u64) -> String {
     )
 }
 
-// Keep IPC text inert and column widths predictable even for malformed package IDs.
+// Keep agent text inert and column widths predictable even for malformed package IDs.
 fn clean(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -230,82 +235,163 @@ fn clean(s: &str) -> String {
 }
 
 pub struct App {
+    pub policy_file: String,
+    pub pending: Option<Job>,
+    preview: Option<(control::VpPolicy, usize)>,
+    submitting: bool,
+    notice: Option<String>,
     path: String,
     tabs: [Tab; TABS.len()],
-    active: usize,
+    pub active: usize,
+    pub generation: u64,
+    inventory_target: Option<String>,
     scroll: Option<usize>,
-    error: Option<String>,
-    last: Option<String>,
 }
 
 impl App {
     pub fn new(path: String) -> Self {
         Self {
             path,
+            policy_file: "policy.json".into(),
+            pending: None,
+            preview: None,
+            submitting: false,
+            notice: None,
             tabs: Default::default(),
             active: 0,
             scroll: None,
-            error: None,
-            last: None,
+            generation: 0,
+            inventory_target: None,
         }
     }
 
-    pub fn update(&mut self, result: Result<Snapshot>) {
-        match result {
-            Err(e) => self.error = Some(format!("{e:#}")),
-            Ok(snapshot) => {
-                self.error = None;
-                self.last = Some(clock(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs(),
-                ));
-                for (i, (tab, items)) in self.tabs.iter_mut().zip(rows(snapshot)).enumerate() {
-                    let keep = tab
-                        .rows
-                        .get(tab.selected)
-                        .and_then(|old| items.iter().position(|r| r.key == old.key));
-                    if keep.is_none() && i == self.active {
-                        self.scroll = None;
-                    }
-                    tab.selected = keep.unwrap_or_default();
-                    tab.rows = items;
+    pub fn receive(&mut self, update: Update) {
+        match update {
+            Update::Page(tab, generation, result) => {
+                if self.generation == generation && self.active == tab {
+                    self.set_page(tab, result);
+                }
+            }
+            Update::Preview(result) => {
+                self.submitting = false;
+                self.notice = None;
+                match result {
+                    Ok(policy) => self.preview = Some((policy, 0)),
+                    Err(err) => self.notice = Some(format!("{err:#}")),
+                }
+            }
+            Update::Applied(result) => {
+                self.submitting = false;
+                self.notice = Some(match result {
+                    Ok(()) => "Policy accepted. Check Packages and Instances.".into(),
+                    Err(err) => format!("ApplyPolicy: {err:#}"),
+                });
+            }
+        }
+    }
+
+    pub(super) fn set_page(&mut self, index: usize, result: Result<Page>) {
+        let tab = &mut self.tabs[index];
+        let items = match result {
+            Err(e) => {
+                tab.error = Some(format!("{e:#}"));
+                return;
+            }
+            Ok(page) => rows(page, index),
+        };
+        tab.error = None;
+        tab.last = Some(clock(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        ));
+        let keep = tab
+            .rows
+            .get(tab.selected)
+            .and_then(|old| items.iter().position(|r| r.key == old.key));
+        if keep.is_none() && index == self.active {
+            self.scroll = None;
+        }
+        tab.selected = keep.unwrap_or_default();
+        tab.rows = items;
+        if index == EBPF_TAB {
+            if let Some(id) = self.inventory_target.take() {
+                if let Some(i) = tab.rows.iter().position(|r| r.key == id) {
+                    tab.selected = i;
+                    self.scroll = Some(0);
+                } else {
+                    self.notice = Some("Patch no longer in eBPF inventory".into());
                 }
             }
         }
     }
 
-    fn inventory_selection(&self) -> Option<usize> {
+    fn inventory_selection(&self) -> Option<String> {
         let tab = &self.tabs[self.active];
         let Detail::Json(detail) = &tab.rows.get(tab.selected)?.detail else {
             return None;
         };
-        let patch = detail["patch_id"].as_str()?;
-        self.tabs[EBPF_TAB]
-            .rows
-            .iter()
-            .position(|row| row.key == patch)
+        let data = detail.get("data").unwrap_or(detail);
+        if data["worker"] != "ebpf" {
+            return None;
+        }
+        Some(data["patch_id"].as_str()?.into())
+    }
+
+    fn show(&mut self, index: usize) {
+        self.generation += 1;
+        self.active = index;
+        self.scroll = None;
+        self.inventory_target = None;
     }
 
     pub fn key(&mut self, key: u8) {
+        if self.submitting {
+            return;
+        }
+        if let Some((draft, selected)) = &mut self.preview {
+            match key {
+                b'j' => *selected = (*selected + 1).min(draft.packages.len().saturating_sub(1)),
+                b'k' => *selected = selected.saturating_sub(1),
+                27 | b'n' => self.preview = None,
+                b'y' => {
+                    let (draft, _) = self.preview.take().unwrap();
+                    self.pending = Some(Job::Apply(draft));
+                    self.submitting = true;
+                    self.notice = Some("Submitting policy...".into());
+                }
+                _ => {}
+            }
+            return;
+        }
+        self.notice = None;
+        if key == b'p' && self.active == 0 && self.scroll.is_none() {
+            self.pending = Some(Job::Load);
+            self.submitting = true;
+            self.notice = Some(format!("Reading {}", self.policy_file));
+            return;
+        }
         if key == b'i' {
-            if let Some(index) = self.inventory_selection() {
-                self.active = EBPF_TAB;
-                self.tabs[EBPF_TAB].selected = index;
-                self.scroll = Some(0);
+            if let Some(id) = self.inventory_selection() {
+                self.show(EBPF_TAB);
+                if let Some(index) = self.tabs[EBPF_TAB].rows.iter().position(|r| r.key == id) {
+                    self.tabs[EBPF_TAB].selected = index;
+                    self.scroll = Some(0);
+                }
+                self.inventory_target = Some(id);
             }
             return;
         }
         let tab = &mut self.tabs[self.active];
         match key {
             b'1'..=b'6' | b'\t' | b'h' => {
-                self.active = match key {
+                let index = match key {
                     b'\t' => (self.active + 1) % TABS.len(),
                     b'h' => (self.active + TABS.len() - 1) % TABS.len(),
                     _ => (key - b'1') as usize,
                 };
-                self.scroll = None;
+                self.show(index);
             }
             b'\r' | b'\n' if !tab.rows.is_empty() => {
                 self.scroll = if self.scroll.is_some() { None } else { Some(0) }
@@ -335,21 +421,31 @@ impl App {
         if width < 60 || height < 10 {
             return "\x1b[H\x1b[2Jvpcli: resize to 60x10 or larger (q quits)".into();
         }
-        let last = self.last.as_deref().unwrap_or("--:--:--");
-        let state = match (&self.error, &self.last) {
+        let active = &self.tabs[self.active];
+        let last = active.last.as_deref().unwrap_or("--:--:--");
+        let state = match (&active.error, &active.last) {
             (Some(_), Some(_)) => "STALE",
             (Some(_), None) => "OFFLINE",
             (None, None) => "CONNECTING",
             _ => "LIVE",
         };
         line(
-            if self.error.is_some() { "1;33" } else { "1;36" },
+            if active.error.is_some() {
+                "1;33"
+            } else {
+                "1;36"
+            },
             &format!(" vpcli   /   Virtual patching     {state}   {last} UTC   2s"),
         );
         line("90", &format!(" {}", self.path));
         let mut nav = String::new();
         for (i, tab) in self.tabs.iter().enumerate() {
-            let label = format!("{} {} {}", i + 1, TABS[i], tab.rows.len());
+            let count = tab
+                .last
+                .as_ref()
+                .map(|_| tab.rows.len().to_string())
+                .unwrap_or_else(|| "-".into());
+            let label = format!("{} {} {}", i + 1, TABS[i], count);
             if i == self.active {
                 nav.push_str(&format!("[{label}]"));
             } else {
@@ -366,11 +462,43 @@ impl App {
             );
         }
         line("1", &nav);
-        if let Some(e) = &self.error {
+        if let Some(e) = &active.error {
             line("33", &format!(" Retrying: {e}"));
         }
         let tab = &self.tabs[self.active];
-        let available = height - 6 - usize::from(self.error.is_some());
+        let available = height - 6 - usize::from(active.error.is_some());
+        if let Some((draft, selected)) = &self.preview {
+            let count = draft.packages.len();
+            line("36", &format!(" Preview  {}", self.policy_file));
+            if count == 0 {
+                line("1;31", " Clear the policy and withdraw all packages?");
+            } else {
+                line(
+                    "1;33",
+                    &format!(" Replace entire policy with {count} assignments?"),
+                );
+            }
+            let space = available - 1;
+            let start = selected
+                .saturating_sub(space / 2)
+                .min(count.saturating_sub(space));
+            for (i, id) in draft.packages.iter().enumerate().skip(start).take(space) {
+                let mode = control::mode(draft, id);
+                line(
+                    if i == *selected { "30;46" } else { "0" },
+                    &format!(" {:>4}  {mode:<10}  {id}", i + 1),
+                );
+            }
+            out.push_str(&format!(
+                "\x1b[J\x1b[{};1H\x1b[1;36m y apply   Esc cancel   j/k scroll\x1b[0m",
+                height
+            ));
+            return out;
+        }
+        if let Some(message) = &self.notice {
+            line("1;33", &format!(" {message}"));
+        }
+        let available = available - usize::from(self.notice.is_some());
         if let Some(scroll) = &mut self.scroll {
             let row = &tab.rows[tab.selected];
             let (label, detail) = match &row.detail {
@@ -403,7 +531,7 @@ impl App {
             }
         } else {
             line("36", HEADINGS[self.active]);
-            if self.last.is_some() && tab.rows.is_empty() {
+            if active.last.is_some() && tab.rows.is_empty() {
                 line(
                     "90",
                     [
@@ -411,7 +539,7 @@ impl App {
                         " No processed packages",
                         " No resolved patches",
                         " No tracked instances",
-                        " No enforcement incidents",
+                        " No incidents",
                         " No eBPF patches",
                     ][self.active],
                 );
@@ -431,6 +559,8 @@ impl App {
         }
         let help = if self.scroll.is_some() {
             " j/k scroll   Esc back   r refresh   q quit"
+        } else if self.active == 0 {
+            " p load policy   j/k move   Enter JSON   r refresh   q quit"
         } else if self.active == EBPF_TAB {
             " 1-6 views  j/k move  Enter inventory  r refresh  q quit"
         } else if self.inventory_selection().is_some() {

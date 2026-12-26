@@ -3,7 +3,7 @@ use std::{borrow::Cow, rc::Rc};
 
 pub(super) struct Instance {
     pub data: Rc<Value>,
-    pub selection: &'static str,
+    pub selection: String,
 }
 
 impl Instance {
