@@ -1,8 +1,8 @@
 use super::api::{self, vp_control_server::VpControl, ApplyPolicyResponse};
+use super::query::{Query, Reply};
 use crate::policy::{self, Mode, VpPolicy};
 use tonic::{Request, Response, Status};
 
-use crate::diagnostics::{Query, Reply};
 use tokio::sync::{mpsc, oneshot};
 pub(super) struct Control(pub mpsc::Sender<Query>);
 impl Control {

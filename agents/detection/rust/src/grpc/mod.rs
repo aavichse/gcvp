@@ -1,6 +1,6 @@
 //! Local VP Control server. The worker runtime owns the listener and connections.
 
-use crate::diagnostics::Query;
+use self::query::Query;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -14,6 +14,7 @@ pub mod api {
     tonic::include_proto!("vp.v1");
 }
 
+mod query;
 mod service;
 
 pub(crate) fn start(path: PathBuf, queries: mpsc::Sender<Query>) {

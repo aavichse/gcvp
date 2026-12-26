@@ -505,5 +505,5 @@ retained events even after a package is withdrawn.
 | [patch.rs](src/patch.rs) | Managing instances, applying patches and updating observations |
 | [tetragon_handler.rs](src/tetragon_handler.rs) | Mapping instances to Tetragon and translating statuses |
 | [poc.rs](src/poc.rs) | Background processing and periodic monitoring |
-| [diagnostics.rs](src/diagnostics.rs) | Handling typed diagnostic queries |
+| [grpc/query.rs](src/grpc/query.rs) | Handling typed diagnostic queries |
 | [tests/vp.rs](tests/vp.rs) | Integration tests covering the instance lifecycle |

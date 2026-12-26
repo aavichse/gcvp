@@ -19,7 +19,6 @@ use std::sync::OnceLock;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 
 pub mod command;
-mod diagnostics;
 #[cfg(feature = "native-ebpf")]
 mod ebpf;
 pub mod grpc;

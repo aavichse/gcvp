@@ -1,5 +1,6 @@
 //! Read requests handled by the single owner of PatchManager.
-use crate::{grpc::api::*, patch::PatchManager, policy};
+use super::api::*;
+use crate::{patch::PatchManager, policy};
 use tokio::sync::oneshot;
 
 pub(crate) type Reply<T> = oneshot::Sender<serde_json::Result<T>>;
