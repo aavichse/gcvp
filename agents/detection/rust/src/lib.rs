@@ -27,8 +27,6 @@ mod package;
 mod patch;
 pub mod policy;
 pub mod tetragon;
-mod tetragon_events;
-mod tetragon_handler;
 pub mod vp;
 
 /// GLib log levels (GLogLevelFlags) passed to the agent logger.

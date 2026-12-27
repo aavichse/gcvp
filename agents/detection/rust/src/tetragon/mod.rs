@@ -1,12 +1,15 @@
 //! Map host-level patch instances to Tetragon's gRPC domain.
+mod client;
+mod events;
+
+pub(crate) use client::probe;
+pub use client::{api, TetragonClient};
+
 use crate::patch::{
     Inventory, Observation, PatchHandler, PatchInstanceStatus, PatchSpec, SelectionContext, When,
 };
-use crate::tetragon::{
-    api::{TracingPolicyMode, TracingPolicyState, TracingPolicyStatus},
-    TetragonClient,
-};
 use anyhow::{ensure, Context, Result};
+use api::{TracingPolicyMode, TracingPolicyState, TracingPolicyStatus};
 use serde_json::{json, Map};
 use serde_yaml_ng::Value;
 use std::os::unix::fs::FileTypeExt;
@@ -14,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 const DOMAIN: &str = "grpc";
 
-pub struct TetragonHandler {
+pub(crate) struct TetragonHandler {
     socket: PathBuf,
     host_root: PathBuf,
     client: Option<TetragonClient>,
@@ -152,11 +155,7 @@ impl PatchHandler for TetragonHandler {
         targets: tokio::sync::watch::Receiver<crate::incident::Targets>,
         reporter: crate::incident::Reporter,
     ) {
-        tokio::spawn(crate::tetragon_events::run(
-            self.socket.clone(),
-            targets,
-            reporter,
-        ));
+        tokio::spawn(events::run(self.socket.clone(), targets, reporter));
     }
 
     fn resolve_handle(&self, spec: &PatchSpec) -> String {
@@ -269,5 +268,4 @@ fn observation(policy: TracingPolicyStatus) -> Observation {
 }
 
 #[cfg(test)]
-#[path = "../tests/unit/tetragon_handler.rs"]
 mod tests;

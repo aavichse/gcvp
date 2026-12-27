@@ -1,9 +1,9 @@
 //! One exact-name filtered stream per daemon. A new target snapshot replaces the stream.
-use crate::incident::{Action, Enforcement, ProcessInfo, Reporter, Targets};
-use crate::tetragon::{
+use super::{
     api::{get_events_response::Event, GetEventsResponse, KprobeAction, Process},
     TetragonClient,
 };
+use crate::incident::{Action, Enforcement, ProcessInfo, Reporter, Targets};
 use anyhow::Result;
 use serde_json::json;
 use std::path::{Path, PathBuf};

@@ -152,7 +152,7 @@ variants:
 async fn tetragon_examples_default_to_nonblocking_probes() {
     let root = Path::new("../cve-examples");
     let mut manager = PatchManager::default();
-    manager.register(crate::tetragon_handler::TetragonHandler::new(
+    manager.register(crate::tetragon::TetragonHandler::new(
         "/unused".into(),
         Default::default(),
     ));

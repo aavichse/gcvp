@@ -112,7 +112,7 @@ fn run(mut stop_rx: Receiver<()>, storage: &std::path::Path) {
         crate::grpc::start(storage.join("vp.grpc.sock"), queries);
         let mut updates = crate::policy::subscribe();
         updates.mark_changed();
-        if let Some(handler) = crate::tetragon_handler::TetragonHandler::configured(storage) {
+        if let Some(handler) = crate::tetragon::TetragonHandler::configured(storage) {
             let path = handler.socket().to_owned();
             manager.register(handler);
             tokio::select! {
