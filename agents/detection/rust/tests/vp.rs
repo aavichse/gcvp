@@ -233,7 +233,7 @@ variants:
     std::os::unix::fs::symlink(root.join(id), root.join("CVE-2024-3333")).unwrap();
     fs::write(root.join("CVE-2024-2222/manifest.yaml"), "kind: invalid").unwrap();
     assert!(darust::da_rust_start());
-    wait_for("Tracing policies count=0", 1).await;
+    wait_for("Connected to Tetragon version=v1.8.0", 1).await;
     let endpoint = dir.path().join("vp.grpc.sock");
     wait_for("VP gRPC listening", 1).await;
     let mut client = VpControlClient::connect(format!("unix://{}", endpoint.display()))

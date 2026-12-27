@@ -2,17 +2,16 @@
 mod client;
 mod events;
 
-pub(crate) use client::probe;
 pub use client::{api, TetragonClient};
 
 use crate::patch::{
-    Inventory, Observation, PatchHandler, PatchInstanceStatus, PatchSpec, SelectionContext, When,
+    HandlerId, Inventory, Observation, PatchHandler, PatchInstanceStatus, PatchSpec,
+    SelectionContext, When, TETRAGON,
 };
 use anyhow::{ensure, Context, Result};
 use api::{TracingPolicyMode, TracingPolicyState, TracingPolicyStatus};
 use serde_json::{json, Map};
 use serde_yaml_ng::Value;
-use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 const DOMAIN: &str = "grpc";
@@ -26,28 +25,18 @@ pub(crate) struct TetragonHandler {
 impl TetragonHandler {
     /// The bundled Docker launcher mounts the host filesystem under /host.
     /// An explicit socket can point to a native daemon with no mount prefix.
-    pub fn configured(storage: &Path) -> Option<Self> {
-        let (socket, default_root) = match std::env::var_os("TETRAGON_SOCKET") {
-            Some(path) => (PathBuf::from(path), PathBuf::new()),
-            None => {
-                let path = storage.join("tetragon/tetragon.sock");
-                if !path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
-                    return None;
-                }
-                (path, PathBuf::from("/host"))
-            }
-        };
+    pub(crate) fn new(storage: &Path) -> Self {
+        let (socket, default_root) =
+            match std::env::var_os("TETRAGON_SOCKET").filter(|s| !s.is_empty()) {
+                Some(path) => (PathBuf::from(path), PathBuf::new()),
+                None => (
+                    storage.join("tetragon/tetragon.sock"),
+                    PathBuf::from("/host"),
+                ),
+            };
         let host_root = std::env::var_os("TETRAGON_HOST_ROOT")
             .map(PathBuf::from)
             .unwrap_or(default_root);
-        Some(Self::new(socket, host_root))
-    }
-
-    pub fn socket(&self) -> &Path {
-        &self.socket
-    }
-
-    pub fn new(socket: PathBuf, host_root: PathBuf) -> Self {
         Self {
             socket,
             host_root,
@@ -55,11 +44,10 @@ impl TetragonHandler {
         }
     }
 
-    async fn client(&mut self) -> Result<&mut TetragonClient> {
-        if self.client.is_none() {
-            self.client = Some(TetragonClient::connect(&self.socket).await?);
-        }
-        Ok(self.client.as_mut().unwrap())
+    fn client(&mut self) -> Result<&mut TetragonClient> {
+        self.client
+            .as_mut()
+            .context("Tetragon handler not initialized")
     }
 }
 
@@ -122,16 +110,31 @@ fn validate_monitor(value: &Value) -> Result<()> {
 
 #[tonic::async_trait]
 impl PatchHandler for TetragonHandler {
-    fn worker(&self) -> &'static str {
-        "tetragon"
+    fn worker(&self) -> HandlerId {
+        TETRAGON
+    }
+
+    async fn init(&mut self) -> Result<()> {
+        log::info!("Connecting to Tetragon socket={}", self.socket.display());
+        let mut client = TetragonClient::connect(&self.socket)
+            .await
+            .with_context(|| format!("Tetragon socket {}", self.socket.display()))?;
+        let version = client.get_version().await.context("GetVersion")?;
+        self.client = Some(client);
+        log::info!("Connected to Tetragon version={version}");
+        Ok(())
+    }
+
+    async fn check_health(&mut self) -> Result<()> {
+        self.client()?.get_version().await.context("GetVersion")?;
+        Ok(())
     }
 
     async fn check_when(&mut self, when: &When, context: &mut SelectionContext) -> Result<bool> {
         const PROBE: &str = "uprobe_regs_change";
         if context.tetragon_uprobe_regs_change.is_none() {
             let result = async {
-                self.client()
-                    .await?
+                self.client()?
                     .probe_enabled(PROBE)
                     .await
                     .context("GetInfo probe")
@@ -183,24 +186,18 @@ impl PatchHandler for TetragonHandler {
         resolve_uprobe_paths(&mut policy, &self.host_root)?;
         policy["metadata"]["name"] = Value::String(name.to_owned());
         let yaml = serde_yaml_ng::to_string(&policy)?;
-        self.client()
-            .await?
-            .add_tracing_policy(yaml, DOMAIN)
-            .await?;
+        self.client()?.add_tracing_policy(yaml, DOMAIN).await?;
         log::info!("added Tetragon policy {name}");
         Ok(())
     }
 
     async fn remove(&mut self, handle: &str) -> Result<()> {
-        self.client()
-            .await?
-            .delete_tracing_policy(handle, DOMAIN)
-            .await?;
+        self.client()?.delete_tracing_policy(handle, DOMAIN).await?;
         Ok(())
     }
 
     async fn inventory(&mut self) -> Result<Inventory> {
-        let response = self.client().await?.list_tracing_policies().await;
+        let response = self.client()?.list_tracing_policies().await;
         log::debug!("ListTracingPolicies response: {response:?}");
         let policies = response?;
         let mut inventory = Inventory::new();

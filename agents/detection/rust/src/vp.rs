@@ -1,12 +1,13 @@
 //! Entry point for new detection code written in Rust.
 //!
 //! `start()` runs during gc-detection-agent init (from `da_rust_start`) and spawns the
-//! `darust-poc` thread, which runs `run()` until `stop()` is called during agent cleanup (from
+//! `vp-poc` thread, which runs `run()` until `stop()` is called during agent cleanup (from
 //! `da_rust_stop`). `stop()` signals the thread and joins it, so the agent exits only after the
 //! thread has finished.
 //!
-//! An optional Tetragon startup check runs on this thread before periodic ticks.
+//! Finish handler registration before serving gRPC or processing policy updates.
 
+use crate::patch::{HandlerId, PatchManager};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -87,7 +88,7 @@ pub fn stop() {
     log::info!("poc: stopped thread {THREAD_NAME}");
 }
 
-/// Run the optional startup probe once. Shutdown cancels even a stalled RPC.
+/// Shutdown can interrupt a stalled initialization or reconciliation RPC.
 fn run(mut stop_rx: Receiver<()>, storage: &std::path::Path) {
     let vp_dir = storage.join("vp");
     log::info!("poc: thread running");
@@ -102,28 +103,23 @@ fn run(mut stop_rx: Receiver<()>, storage: &std::path::Path) {
         }
     };
     runtime.block_on(async {
-        let mut manager = crate::patch::PatchManager::default();
-        #[cfg(feature = "native-ebpf")]
-        match crate::ebpf::EbpfHandler::configured() {
-            Ok(handler) => manager.register(handler),
-            Err(error) => log::error!("native eBPF registration failed: {error:#}"),
+        let mut manager = PatchManager::default();
+        for id in HandlerId::ALL {
+            let Some(handler) = id.create(storage) else {
+                continue;
+            };
+            let result = tokio::select! {
+                _ = &mut stop_rx => return,
+                result = manager.register(handler) => result,
+            };
+            if let Err(error) = result {
+                log::error!("{} registration failed: {error:#}", id.name());
+            }
         }
         let (queries, mut requests) = tokio::sync::mpsc::channel(8);
         crate::grpc::start(storage.join("vp.grpc.sock"), queries);
         let mut updates = crate::policy::subscribe();
         updates.mark_changed();
-        if let Some(handler) = crate::tetragon::TetragonHandler::configured(storage) {
-            let path = handler.socket().to_owned();
-            manager.register(handler);
-            tokio::select! {
-                _ = &mut stop_rx => return,
-                result = crate::tetragon::probe(&path) => {
-                    if let Err(err) = result {
-                        log::warn!("Tetragon check failed socket={}: {err}", path.display());
-                    }
-                }
-            }
-        }
         let mut ticks = tokio::time::interval(TICK_INTERVAL);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {

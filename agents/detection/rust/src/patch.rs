@@ -1,4 +1,4 @@
-//! In-memory desired specs and worker observations, owned by the POC thread.
+//! In-memory desired specs and worker observations, owned by the VP thread.
 use crate::incident::{Reporter, Target, Targets};
 pub use crate::package::When;
 use crate::{
@@ -9,9 +9,66 @@ use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Index, IndexMut};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
+
+/// Fixed slots for built-in handlers. Only the names cross the manifest and IPC boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[repr(usize)]
+pub enum HandlerId {
+    Ebpf,
+    Tetragon,
+}
+
+pub(crate) use HandlerId::{Ebpf as EBPF, Tetragon as TETRAGON};
+
+impl HandlerId {
+    pub const ALL: [Self; 2] = [EBPF, TETRAGON];
+
+    pub(crate) fn create(self, storage: &Path) -> Option<Box<dyn PatchHandler>> {
+        match self {
+            EBPF => Some(Box::<crate::ebpf::EbpfHandler>::default()),
+            TETRAGON => Some(Box::new(crate::tetragon::TetragonHandler::new(storage))),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EBPF => "ebpf",
+            TETRAGON => "tetragon",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.name() == name)
+    }
+}
+
+/// A subscription lives exactly as long as its successfully initialized handler.
+struct RegisteredHandler {
+    handler: Box<dyn PatchHandler>,
+    subscription: watch::Sender<Targets>,
+}
+
+#[derive(Default)]
+struct Handlers([Option<RegisteredHandler>; HandlerId::ALL.len()]);
+
+impl Index<HandlerId> for Handlers {
+    type Output = Option<RegisteredHandler>;
+
+    fn index(&self, id: HandlerId) -> &Self::Output {
+        &self.0[id as usize]
+    }
+}
+
+impl IndexMut<HandlerId> for Handlers {
+    fn index_mut(&mut self, id: HandlerId) -> &mut Self::Output {
+        &mut self.0[id as usize]
+    }
+}
 
 #[derive(Clone, Serialize)]
 pub struct PatchSpec {
@@ -21,7 +78,7 @@ pub struct PatchSpec {
     pub package_id: String,
     pub version: String,
     pub variant: String,
-    pub worker: String,
+    pub worker: HandlerId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
     #[serde(skip)]
@@ -89,6 +146,43 @@ struct PatchInstanceReport {
 // A successful inventory is complete. Only then does an omitted handle mean missing.
 pub type Inventory = HashMap<String, Observation>;
 
+/// Latest worker check, independent of the status of any individual patch.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct HandlerHealth {
+    pub checked_at_unix: u64,
+    #[serde(flatten)]
+    pub state: HandlerState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(crate) enum HandlerState {
+    Healthy,
+    Unhealthy { error: String },
+    InitFailed { error: String },
+}
+
+impl HandlerHealth {
+    fn new(state: HandlerState) -> Self {
+        Self {
+            checked_at_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            state,
+        }
+    }
+
+    fn from_check<T>(result: &Result<T>) -> Self {
+        Self::new(match result {
+            Ok(_) => HandlerState::Healthy,
+            Err(error) => HandlerState::Unhealthy {
+                error: format!("{error:#}"),
+            },
+        })
+    }
+}
+
 /// Shares capability results, including errors, across one assignment.
 #[derive(Default)]
 pub struct SelectionContext {
@@ -97,12 +191,23 @@ pub struct SelectionContext {
 
 #[tonic::async_trait]
 pub trait PatchHandler: Send {
-    /// Returns the worker name used in package manifests and handler registration.
-    fn worker(&self) -> &'static str;
+    /// Identifies the handler slot and manifest name.
+    fn worker(&self) -> HandlerId;
+
+    /// Called once per registration before incident processing. An error aborts registration.
+    async fn init(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Check availability when no patch inventory is needed on a periodic tick.
+    async fn check_health(&mut self) -> Result<()>;
 
     /// Evaluates a known condition. An unavailable fact is an error rather than a mismatch.
     async fn check_when(&mut self, _when: &When, _context: &mut SelectionContext) -> Result<bool> {
-        bail!("worker {} does not support this condition", self.worker());
+        bail!(
+            "worker {} does not support this condition",
+            self.worker().name()
+        );
     }
 
     /// A handler can consume its own stream or native event buffer independently of polling.
@@ -176,7 +281,7 @@ impl PatchInstance {
                 "patch_id={} instance_id={} worker={} handle={} report={}",
                 self.spec.patch_id,
                 self.instance_id,
-                self.spec.worker,
+                self.spec.worker.name(),
                 self.handle,
                 serde_json::json!(report)
             );
@@ -188,8 +293,9 @@ impl PatchInstance {
 #[derive(Default)]
 pub struct PatchManager {
     pub(crate) incidents: Reporter,
-    subscriptions: HashMap<&'static str, watch::Sender<Targets>>,
-    handlers: HashMap<&'static str, Box<dyn PatchHandler>>,
+    // Keep failed registrations visible without making them eligible for work.
+    health: BTreeMap<&'static str, HandlerHealth>,
+    handlers: Handlers,
     // A fingerprint identifies the exact revision to reuse on repeated assignments.
     packages: BTreeMap<String, Result<String, String>>,
     // Preserve one verified revision through failed or pending replacements,
@@ -199,6 +305,11 @@ pub struct PatchManager {
 }
 
 impl PatchManager {
+    #[cfg(test)]
+    pub(crate) fn handler_health(&self) -> &BTreeMap<&'static str, HandlerHealth> {
+        &self.health
+    }
+
     pub(crate) fn resolution(&self, id: &str) -> &'static str {
         match self.packages.get(id) {
             Some(Ok(_)) => "resolved",
@@ -237,7 +348,7 @@ impl PatchManager {
         let mut patches: Vec<_> = self
             .instances
             .values()
-            .filter(|i| worker.is_none_or(|w| i.spec.worker == w))
+            .filter(|i| worker.is_none_or(|w| i.spec.worker.name() == w))
             .collect();
         patches.sort_unstable_by_key(|instance| (&instance.spec.patch_id, &instance.instance_id));
         patches
@@ -256,25 +367,52 @@ impl PatchManager {
             .collect()
     }
 
-    /// Registers a handler by worker name, replacing any handler with the same name.
-    pub fn register(&mut self, handler: impl PatchHandler + 'static) {
+    /// Replace an existing handler and subscription only after initialization succeeds.
+    pub async fn register(&mut self, mut handler: Box<dyn PatchHandler>) -> Result<()> {
+        let id = handler.worker();
+        let worker = id.name();
+        if let Err(error) = handler.init().await {
+            // A failed replacement leaves the running handler and its health intact.
+            if self.handlers[id].is_none() {
+                self.health.insert(
+                    worker,
+                    HandlerHealth::new(HandlerState::InitFailed {
+                        error: format!("{error:#}"),
+                    }),
+                );
+            }
+            return Err(error);
+        }
+        self.health
+            .insert(worker, HandlerHealth::new(HandlerState::Healthy));
         let (tx, rx) = watch::channel(Targets::new());
         handler.start_incidents(rx, self.incidents.clone());
-        self.subscriptions.insert(handler.worker(), tx);
-        self.handlers.insert(handler.worker(), Box::new(handler));
+        self.handlers[id] = Some(RegisteredHandler {
+            handler,
+            subscription: tx,
+        });
+        Ok(())
     }
 
     /// Repair the selected revision and its last verified fallback.
     /// A successful inventory that omits a handle means `Missing`.
     /// An inventory error means `Unknown`.
-    async fn refresh_status(&mut self) {
-        for (worker, handler) in &mut self.handlers {
+    async fn refresh_status(&mut self, check_idle: bool) {
+        for id in HandlerId::ALL {
+            let Some(RegisteredHandler {
+                handler,
+                subscription,
+            }) = &mut self.handlers[id]
+            else {
+                continue;
+            };
+            let worker = id.name();
             // Keep the verified fallback repairing links until the selected
             // variant is healthy, even when promotion fails to load.
             let desired = self
                 .instances
                 .iter()
-                .filter(|(_, i)| i.spec.worker == *worker)
+                .filter(|(_, i)| i.spec.worker == id)
                 .filter(|(key, i)| {
                     let id = &i.spec.package_id;
                     self.packages.get(id).and_then(|r| r.as_ref().ok()) == Some(*key)
@@ -285,17 +423,21 @@ impl PatchManager {
             let mut instances = self
                 .instances
                 .values_mut()
-                .filter(|instance| instance.spec.worker == *worker)
+                .filter(|instance| instance.spec.worker == id)
                 .peekable();
             if instances.peek().is_none() {
+                if check_idle {
+                    let result = handler.check_health().await;
+                    self.health
+                        .insert(worker, HandlerHealth::from_check(&result));
+                }
                 continue;
             }
             handler.set_desired(desired);
             let inventory = handler.inventory().await;
-            let checked_at = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
+            let health = HandlerHealth::from_check(&inventory);
+            let checked_at = health.checked_at_unix;
+            self.health.insert(worker, health);
             for instance in instances {
                 let observation = match &inventory {
                     Ok(entries) => {
@@ -318,10 +460,10 @@ impl PatchManager {
                 .instances
                 .values()
                 .filter(|i| {
-                    i.spec.worker == *worker
+                    i.spec.worker == id
                         && i.report.as_ref().is_some_and(|r| {
                             r.observation.status == PatchInstanceStatus::Enabled
-                                || (*worker == "tetragon"
+                                || (id == TETRAGON
                                     && i.spec.mode == Some(Mode::Monitor)
                                     && r.observation.status == PatchInstanceStatus::Monitoring)
                         })
@@ -334,13 +476,13 @@ impl PatchManager {
                             patch_id: i.spec.patch_id.clone(),
                             package_id: i.spec.package_id.clone(),
                             version: i.spec.version.clone(),
-                            worker: i.spec.worker.clone(),
+                            worker: i.spec.worker.name().to_owned(),
                             monitoring: i.spec.mode == Some(Mode::Monitor) && i.ready(),
                         },
                     )
                 })
                 .collect();
-            self.subscriptions[worker].send_if_modified(|previous| {
+            subscription.send_if_modified(|previous| {
                 if *previous == targets {
                     return false;
                 }
@@ -381,7 +523,10 @@ impl PatchManager {
             if variant.mode != mode {
                 continue;
             }
-            let Some(handler) = self.handlers.get_mut(variant.worker.as_str()) else {
+            let Some(id) = HandlerId::from_name(&variant.worker) else {
+                continue;
+            };
+            let Some(RegisteredHandler { handler, .. }) = &mut self.handlers[id] else {
                 continue;
             };
             supported = true;
@@ -408,7 +553,7 @@ impl PatchManager {
         if package
             .variants
             .iter()
-            .any(|v| v.mode == mode && v.worker == "tetragon")
+            .any(|v| v.mode == mode && v.worker == TETRAGON.name())
         {
             bail!("Tetragon unavailable. Start run-tetragon before the agent or set TETRAGON_SOCKET and restart the agent");
         }
@@ -422,14 +567,18 @@ impl PatchManager {
             let instance_id = std::fs::read_to_string("/proc/sys/kernel/random/uuid")?
                 .trim()
                 .to_owned();
-            let handle = self.handlers[spec.worker.as_str()].resolve_handle(&spec);
+            let handle = self.handlers[spec.worker]
+                .as_ref()
+                .expect("selected handler")
+                .handler
+                .resolve_handle(&spec);
             log::info!(
                 "package={} patch_id={} version={} instance_id={} worker={} handle={handle}",
                 spec.package_id,
                 spec.patch_id,
                 spec.version,
                 instance_id,
-                spec.worker
+                spec.worker.name()
             );
             self.instances.insert(
                 key.clone(),
@@ -449,7 +598,7 @@ impl PatchManager {
     /// Inspect before deletion and confirm absence before dropping the tracking record.
     /// Retire superseded variants after the replacement verifies its requested mode.
     pub async fn poll(&mut self, updates: &watch::Receiver<VpPolicy>) {
-        self.refresh_status().await;
+        self.refresh_status(true).await;
         self.withdraw(updates, true).await;
     }
 
@@ -467,7 +616,7 @@ impl PatchManager {
                     Some(Ok(selected)) => {
                         let replacement = &self.instances[selected];
                         (replacement.spec.variant != instance.spec.variant
-                            || (instance.spec.worker == "ebpf" && selected != key))
+                            || (instance.spec.worker == EBPF && selected != key))
                             && replacement.ready()
                     }
                 };
@@ -505,10 +654,10 @@ impl PatchManager {
                 continue;
             }
             attempted = true;
-            let handler = self
-                .handlers
-                .get_mut(instance.spec.worker.as_str())
-                .expect("registered handler");
+            let handler = &mut self.handlers[instance.spec.worker]
+                .as_mut()
+                .expect("registered handler")
+                .handler;
             instance.removal_error = Some(match handler.remove(&instance.handle).await {
                 Ok(()) => "waiting for confirmed removal".into(),
                 Err(err) => {
@@ -518,7 +667,7 @@ impl PatchManager {
             });
         }
         if attempted {
-            self.refresh_status().await;
+            self.refresh_status(false).await;
         }
         self.instances.retain(|key, instance| {
             let removed = retiring.contains(key)
@@ -563,7 +712,9 @@ impl PatchManager {
         self.verified.retain(|id, _| packages.contains_key(id));
         self.packages = packages;
         // A load failure for an assigned package is not a withdrawal.
-        self.poll(updates).await;
+        // Policy changes must not wait for unrelated idle workers.
+        self.refresh_status(false).await;
+        self.withdraw(updates, true).await;
         let mut attempted = false;
         for key in requested {
             if updates.has_changed().unwrap_or(true) {
@@ -575,10 +726,10 @@ impl PatchManager {
             {
                 continue;
             }
-            let handler = self
-                .handlers
-                .get_mut(instance.spec.worker.as_str())
-                .expect("registered handler");
+            let handler = &mut self.handlers[instance.spec.worker]
+                .as_mut()
+                .expect("registered handler")
+                .handler;
             attempted = true;
             match handler.apply(&instance.spec, &instance.handle).await {
                 Ok(()) => instance.owned = true,
@@ -587,7 +738,7 @@ impl PatchManager {
         }
         // An add can succeed even if its reply times out.
         if attempted {
-            self.refresh_status().await;
+            self.refresh_status(false).await;
             self.withdraw(updates, false).await;
         }
     }

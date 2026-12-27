@@ -93,7 +93,10 @@ async fn mode_selection_precedes_variant_order_and_never_falls_through() {
         assert!(package::load(tmp.path(), ID).is_err());
     }
     let mut manager = PatchManager::default();
-    manager.register(EbpfHandler::default());
+    manager
+        .register(Box::<EbpfHandler>::default())
+        .await
+        .unwrap();
     let (tx, mut rx) = watch::channel(VpPolicy {
         packages: vec![ID.into()],
         ..Default::default()
@@ -193,7 +196,10 @@ async fn live_assignment() {
             .success());
     };
     let mut manager = PatchManager::default();
-    manager.register(EbpfHandler::default());
+    manager
+        .register(Box::<EbpfHandler>::default())
+        .await
+        .unwrap();
     let (tx, mut rx) = watch::channel(VpPolicy {
         packages: vec![ID.into()],
         ..Default::default()
@@ -305,7 +311,10 @@ async fn live_assignment() {
         drop(manager);
         call("--baseline");
         manager = PatchManager::default();
-        manager.register(EbpfHandler::default());
+        manager
+            .register(Box::<EbpfHandler>::default())
+            .await
+            .unwrap();
         manager.process(tmp.path(), &mut rx).await;
         assert_ne!(
             snapshot(&manager)["worker_internal_id"],

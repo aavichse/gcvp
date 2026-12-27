@@ -1,5 +1,5 @@
 //! Load only explicitly assigned packages from trusted, manually staged storage.
-use crate::patch::PatchSpec;
+use crate::patch::{HandlerId, PatchSpec};
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -118,7 +118,7 @@ pub(crate) fn load(root: &Path, id: &str) -> Result<PatchPackage> {
             package
                 .variants
                 .iter()
-                .all(|v| matches!(v.worker.as_str(), "ebpf" | "tetragon") && v.mode.is_some()),
+                .all(|v| HandlerId::from_name(&v.worker).is_some() && v.mode.is_some()),
             "mode-aware packages require an explicit mode on each eBPF or Tetragon variant"
         );
         ensure!(
@@ -171,7 +171,7 @@ pub(crate) fn load_variant(
         };
         if config != Default::default() {
             ensure!(
-                variant.worker == "ebpf",
+                variant.worker == HandlerId::Ebpf.name(),
                 "native options require worker ebpf"
             );
             hash.update(b"ebpf-config-v1");
@@ -188,7 +188,7 @@ pub(crate) fn load_variant(
         package_id: id.clone(),
         version: metadata.version.clone(),
         variant: variant.name.clone(),
-        worker: variant.worker.clone(),
+        worker: HandlerId::from_name(&variant.worker).context("unknown worker")?,
         artifact,
     })
 }

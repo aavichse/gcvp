@@ -54,6 +54,22 @@ async fn cjr_and_grpc_replace_the_same_policy() {
     let diagnostics = dir.path().join("vp.sock");
     let cjr = [c"CVE-2024-0582".as_ptr()];
 
+    // A stalled registration must block diagnostics, but not shutdown.
+    let daemon = dir.path().join("stalled.sock");
+    std::env::set_var("TETRAGON_SOCKET", &daemon);
+    let listener = tokio::net::UnixListener::bind(&daemon).unwrap();
+    assert!(darust::da_rust_start());
+    let (_peer, _) = timeout(Duration::from_secs(2), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!socket.exists());
+    let before = std::time::Instant::now();
+    darust::da_rust_stop();
+    assert!(before.elapsed() < Duration::from_secs(2));
+    drop(listener);
+    std::env::set_var("TETRAGON_SOCKET", dir.path().join("missing.sock"));
+
     // A bind failure leaves the existing file and CJR intact.
     fs::write(&socket, "occupied").unwrap();
     assert!(darust::da_rust_start());

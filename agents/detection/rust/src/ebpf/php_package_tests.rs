@@ -112,7 +112,10 @@ async fn live_php_upload_package() {
     stage(tmp.path(), &binary);
 
     let mut manager = PatchManager::default();
-    manager.register(EbpfHandler::default());
+    manager
+        .register(Box::<EbpfHandler>::default())
+        .await
+        .unwrap();
     let (policy, mut updates) = watch::channel(VpPolicy::default());
     for (mode, status, expected) in [
         (Mode::Monitor, "monitoring", "P"),

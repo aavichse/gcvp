@@ -5,7 +5,7 @@ mod pins;
 mod types;
 
 use crate::patch::{
-    Inventory, Observation, PatchHandler, PatchInstanceStatus as Status, PatchSpec,
+    HandlerId, Inventory, Observation, PatchHandler, PatchInstanceStatus as Status, PatchSpec, EBPF,
 };
 use anyhow::{ensure, Context, Result};
 use deployment::{Deployment, Plan};
@@ -160,16 +160,6 @@ impl Runtime {
 }
 
 impl EbpfHandler {
-    pub fn configured() -> Result<Self> {
-        let pins = std::env::var_os("VP_EBPF_PIN_ROOT")
-            .map(|path| pins::Store::open(std::path::Path::new(&path)).map(Arc::new))
-            .transpose()?;
-        Ok(Self {
-            pins,
-            ..Self::default()
-        })
-    }
-
     // Run all native operations under the same lock, off the agent's async thread.
     async fn run<T: Send + 'static>(
         &self,
@@ -188,9 +178,24 @@ impl EbpfHandler {
 
 #[tonic::async_trait]
 impl PatchHandler for EbpfHandler {
-    fn worker(&self) -> &'static str {
-        "ebpf"
+    fn worker(&self) -> HandlerId {
+        EBPF
     }
+
+    async fn init(&mut self) -> Result<()> {
+        if let Some(root) = std::env::var_os("VP_EBPF_PIN_ROOT") {
+            self.pins = Some(Arc::new(
+                pins::Store::open(std::path::Path::new(&root)).context("open eBPF pin root")?,
+            ));
+        }
+        Ok(())
+    }
+
+    async fn check_health(&mut self) -> Result<()> {
+        ensure!(!self.registry.is_poisoned(), "native registry unavailable");
+        Ok(())
+    }
+
     fn set_desired(&mut self, handles: HashSet<String>) {
         self.desired = Some(handles);
     }

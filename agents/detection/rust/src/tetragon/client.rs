@@ -113,23 +113,3 @@ impl TetragonClient {
         Ok(response.into_inner().policies)
     }
 }
-
-pub(crate) async fn probe(socket: &Path) -> Result<(), Status> {
-    log::info!("Connecting to Tetragon socket={}", socket.display());
-    let mut client = TetragonClient::connect(socket).await?;
-    let version = client.get_version().await?;
-    log::info!("Connected to Tetragon version={version}");
-    let policies = client.list_tracing_policies().await?;
-    log::info!("Tracing policies count={}", policies.len());
-    for policy in policies {
-        log::info!(
-            "Tracing policy domain={} namespace={} name={} state={} error={}",
-            policy.domain,
-            policy.namespace,
-            policy.name,
-            policy.state,
-            policy.error
-        );
-    }
-    Ok(())
-}
