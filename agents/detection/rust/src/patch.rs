@@ -305,7 +305,6 @@ pub struct PatchManager {
 }
 
 impl PatchManager {
-    #[cfg(test)]
     pub(crate) fn handler_health(&self) -> &BTreeMap<&'static str, HandlerHealth> {
         &self.health
     }

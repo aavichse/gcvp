@@ -10,6 +10,8 @@ service VpControl {
   rpc ListPatches(ListPatchesRequest) returns (ListPatchesResponse);
   rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
   rpc ListIncidents(ListIncidentsRequest) returns (ListIncidentsResponse);
+  // Cached registration and health results, including failed initializations.
+  rpc ListHandlers(ListHandlersRequest) returns (ListHandlersResponse);
 }
 
 message VpPolicy {
@@ -45,6 +47,15 @@ message ListInstancesRequest {
 message ListInstancesResponse { repeated PatchInstance instances = 1; }
 message ListIncidentsRequest {}
 message ListIncidentsResponse { repeated Incident incidents = 1; }
+message ListHandlersRequest {}
+message ListHandlersResponse { repeated HandlerHealth handlers = 1; }
+message HandlerHealth {
+  string worker = 1;
+  // healthy, unhealthy or init_failed
+  string status = 2;
+  uint64 checked_at_unix = 3;
+  optional string error = 4;
+}
 
 message PackageStatus {
   string package_id = 1;

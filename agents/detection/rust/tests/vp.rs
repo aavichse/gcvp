@@ -239,6 +239,22 @@ variants:
     let mut client = VpControlClient::connect(format!("unix://{}", endpoint.display()))
         .await
         .unwrap();
+    let handlers = client
+        .list_handlers(vp::ListHandlersRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .handlers;
+    assert!(handlers.iter().any(|h| h.worker == "tetragon"));
+    assert_eq!(
+        handlers.iter().any(|h| h.worker == "ebpf"),
+        cfg!(feature = "native-ebpf")
+    );
+    for handler in handlers {
+        assert_eq!(handler.status, "healthy", "{handler:?}");
+        assert!(handler.checked_at_unix > 0);
+        assert!(handler.error.is_none());
+    }
     assert!(client
         .get_policy(vp::GetPolicyRequest {})
         .await
@@ -410,6 +426,18 @@ variants:
     // No further assignment is needed to observe failures or recovery.
     wait_for(r#""status":"unknown""#, 1).await;
     let unavailable = latest_report();
+    let failed = client
+        .list_handlers(vp::ListHandlersRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .handlers
+        .into_iter()
+        .find(|h| h.worker == "tetragon")
+        .unwrap();
+    assert_eq!(failed.status, "unhealthy");
+    assert!(failed.error.unwrap().contains("inventory offline"));
+    assert_eq!(failed.checked_at_unix, unavailable["checked_at_unix"]);
     assert_eq!(unavailable["worker_internal_id"], "42");
     assert!(unavailable["error"]
         .as_str()
@@ -422,6 +450,17 @@ variants:
         state.policies[0].state = 2;
     }
     wait_for(r#""status":"disabled""#, 1).await;
+    let recovered = client
+        .list_handlers(vp::ListHandlersRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .handlers
+        .into_iter()
+        .find(|h| h.worker == "tetragon")
+        .unwrap();
+    assert_eq!(recovered.status, "healthy");
+    assert!(recovered.error.is_none());
     assert_eq!(latest_report()["worker_internal_id"], "57");
     assert_eq!(common::logged("worker ID changed from 42 to 57").len(), 1);
     send(&[id]);

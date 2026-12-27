@@ -94,6 +94,20 @@ async fn cjr_and_grpc_replace_the_same_policy() {
         .unwrap();
     assert_eq!(current_policy().packages, ["CVE-2024-0582"]);
 
+    let handlers = client
+        .list_handlers(ListHandlersRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .handlers;
+    let failed = handlers.iter().find(|h| h.worker == "tetragon").unwrap();
+    assert_eq!(failed.status, "init_failed");
+    assert!(failed.error.as_deref().unwrap().contains("missing.sock"));
+    #[cfg(feature = "native-ebpf")]
+    assert!(handlers
+        .iter()
+        .any(|h| h.worker == "ebpf" && h.status == "healthy"));
+
     assert!(!diagnostics.exists());
     let a = "CVE-2024-1111";
     let b = "CVE-2024-2222";

@@ -1,6 +1,9 @@
 //! Read requests handled by the single owner of PatchManager.
 use super::api::*;
-use crate::{patch::PatchManager, policy};
+use crate::{
+    patch::{HandlerState, PatchManager},
+    policy,
+};
 use tokio::sync::oneshot;
 
 pub(crate) type Reply<T> = oneshot::Sender<serde_json::Result<T>>;
@@ -10,6 +13,7 @@ pub(crate) enum Query {
     ListPatches(Reply<ListPatchesResponse>),
     ListInstances(Option<String>, Reply<ListInstancesResponse>),
     ListIncidents(Reply<ListIncidentsResponse>),
+    ListHandlers(Reply<ListHandlersResponse>),
 }
 
 fn answer<T>(reply: Reply<T>, read: impl FnOnce() -> serde_json::Result<T>) {
@@ -77,6 +81,28 @@ impl Query {
             Self::ListIncidents(tx) => {
                 answer(tx, || serde_json::from_value(manager.incidents.dump()))
             }
+            Self::ListHandlers(tx) => answer(tx, || {
+                let handlers = manager
+                    .handler_health()
+                    .iter()
+                    .map(|(&worker, health)| {
+                        let (status, error) = match &health.state {
+                            HandlerState::Healthy => ("healthy", None),
+                            HandlerState::Unhealthy { error } => ("unhealthy", Some(error.clone())),
+                            HandlerState::InitFailed { error } => {
+                                ("init_failed", Some(error.clone()))
+                            }
+                        };
+                        HandlerHealth {
+                            worker: worker.into(),
+                            status: status.into(),
+                            checked_at_unix: health.checked_at_unix,
+                            error,
+                        }
+                    })
+                    .collect();
+                Ok(ListHandlersResponse { handlers })
+            }),
         }
     }
 }

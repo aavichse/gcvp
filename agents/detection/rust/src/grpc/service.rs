@@ -86,4 +86,10 @@ impl VpControl for Control {
     ) -> Result<Response<api::ListIncidentsResponse>, Status> {
         self.query(Query::ListIncidents).await
     }
+    async fn list_handlers(
+        &self,
+        _: Request<api::ListHandlersRequest>,
+    ) -> Result<Response<api::ListHandlersResponse>, Status> {
+        self.query(Query::ListHandlers).await
+    }
 }
