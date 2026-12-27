@@ -54,17 +54,31 @@ original selection order.
 
 ## 2. How we track everything in memory
 
-The central component is `PatchManager` in [patch.rs:130](src/patch.rs#L130).
+The [patch manager](src/patch.rs) owns the following collections.
 
 ```rust
 pub struct PatchManager {
-    handlers: HashMap<&'static str, Box<dyn PatchHandler>>,
+    handlers: Handlers,
+    health: BTreeMap<&'static str, HandlerHealth>,
 
     packages: BTreeMap<String, Result<String, String>>,
 
     instances: HashMap<String, PatchInstance>,
 }
 ```
+
+### Handler registration and health
+
+Each `HandlerId` has a fixed slot. The VP worker awaits eBPF initialization
+when compiled in, then connects to Tetragon and calls `GetVersion`. A successful
+registration installs the handler and its incident subscription together.
+If initialization fails, an empty slot stays empty and reports `init_failed`.
+A failed replacement preserves the previous handler and subscription.
+
+`ListHandlers` reads the cached results. Inventory supplies the check result
+and timestamp for handlers with tracked instances. Every 10 seconds the worker
+also checks idle handlers. An error sets `unhealthy` until a successful check
+sets `healthy`. A healthy handler can still report a disabled or missing patch.
 
 ### Packages collection
 
@@ -167,7 +181,7 @@ Tetragon might initially assign ID `42`. After recreating the policy, it might a
 
 The detection agent still tracks the same instance through its handle, updates the internal ID and logs a warning that ownership is unverified.
 
-See [tetragon_handler.rs](src/tetragon_handler.rs#L39).
+See [TetragonHandler::resolve_handle](src/tetragon/mod.rs#L164).
 
 ---
 
@@ -331,11 +345,11 @@ Query worker inventory
            Update report
 ```
 
-See [PatchManager::process](src/patch.rs#L202).
+See [PatchManager::process](src/patch.rs#L690).
 
 ### Flow B — Periodic monitoring
 
-Your current working tree has a polling interval of **10 seconds**, configured in [vp.rs:16](src/vp.rs#L16).
+The [VP worker](src/vp.rs#L17) polls every **10 seconds**. For tracked Tetragon instances the flow is
 
 ```text
 Every 10 seconds
@@ -362,7 +376,7 @@ Tetragon inventory is read-only. An externally deleted Tetragon policy
 is reported as `missing` until reassignment. The native eBPF worker can
 repair links for the selected revision and the last verified fallback.
 
-See [PatchManager::refresh_status](src/patch.rs#L164).
+See [PatchManager::refresh_status](src/patch.rs#L402).
 
 ---
 
@@ -503,7 +517,7 @@ retained events even after a package is withdrawn.
 | [policy.rs](src/policy.rs) | Store and publish the latest desired policy |
 | [package.rs](src/package.rs) | Loading packages, selecting variants and calculating identity |
 | [patch.rs](src/patch.rs) | Managing instances, applying patches and updating observations |
-| [tetragon_handler.rs](src/tetragon_handler.rs) | Mapping instances to Tetragon and translating statuses |
+| [tetragon/mod.rs](src/tetragon/mod.rs) | Mapping instances to Tetragon and translating statuses |
 | [vp.rs](src/vp.rs) | Background processing and periodic monitoring |
 | [grpc/query.rs](src/grpc/query.rs) | Handling typed diagnostic queries |
 | [tests/vp.rs](tests/vp.rs) | Integration tests covering the instance lifecycle |

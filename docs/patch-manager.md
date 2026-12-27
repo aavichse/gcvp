@@ -2,7 +2,7 @@
 
 **Linux POC** · In memory · Tetragon v1.8.0 · [Run the demo](../../agents/detection/vp-poc.md)
 
-**Policy updates can apply patches. The one-second timer only observes them.**
+**Policy updates can apply patches. The worker checks handler health and patch status every 10 seconds.**
 
 ## 1. Runtime architecture
 
@@ -14,11 +14,12 @@ graph TD
         S["gRPC server"] -->|Direct call| V
         V -->|VpPolicy| W["Tokio watch channel"]
         W -->|Policy change| M["PatchManager"]
-        T["One-second timer"] -->|Refresh status| M
+        T["10-second timer"] -->|Refresh status| M
         M -->|Requested CVE IDs| L["package.rs"]
         L -->|PatchSpec| M
         M -->|Owns| I["Instances by revision fingerprint"]
         M -->|Select by worker| H["TetragonHandler"]
+        M -->|Select by worker| E["EbpfHandler"]
         H --> G["TetragonClient"]
     end
     A["Aggregator"] -->|vp-set-policy| C
@@ -31,10 +32,17 @@ graph TD
 | --- | --- |
 | [CJR adapter](../agents/detection/rust/src/command.rs) · [gRPC adapter](../agents/detection/rust/src/grpc/service.rs) | Convert each request into a Rust `VpPolicy` |
 | [VP Control](../agents/detection/rust/src/policy.rs) · [worker](../agents/detection/rust/src/vp.rs) | Publish the latest assignment, schedule work and cancel on shutdown |
-| [package.rs](../../agents/detection/rust/src/package.rs) | Validate the local manifest, select a variant and hash the artifact |
-| [patch.rs](../../agents/detection/rust/src/patch.rs) | Own all instances and one handler per worker type |
-| [tetragon_handler.rs](../../agents/detection/rust/src/tetragon_handler.rs) | Render policy YAML and translate inventory into observations |
-| [tetragon.rs](../agents/detection/rust/src/tetragon.rs) · [protobuf](../agents/detection/rust/tetragon.proto) | Allow 5 s for connection and each unary RPC. Keep `GetEvents` open because Tetragon may delay response headers until the first matching event. |
+| [package.rs](../agents/detection/rust/src/package.rs) | Validate the local manifest, select a variant and hash the artifact |
+| [patch.rs](../agents/detection/rust/src/patch.rs) | Own instances, handler registrations, subscriptions and cached health |
+| [ebpf/mod.rs](../agents/detection/rust/src/ebpf/mod.rs) | Manage native eBPF deployments and check the registry |
+| [tetragon/mod.rs](../agents/detection/rust/src/tetragon/mod.rs) | Render policy YAML and translate inventory into observations |
+| [tetragon/client.rs](../agents/detection/rust/src/tetragon/client.rs) · [protobuf](../agents/detection/rust/tetragon.proto) | Allow 5 s for connection and each unary RPC. Keep `GetEvents` open because Tetragon may delay response headers until the first matching event. |
+| [tetragon/events.rs](../agents/detection/rust/src/tetragon/events.rs) | Subscribe to verified targets and report matching events |
+
+The VP worker awaits eBPF registration first when native support is enabled,
+then Tetragon registration. It starts gRPC and processes the latest policy
+after these attempts finish. Only initialized handlers receive subscriptions
+and participate in variant selection. Shutdown can cancel a pending RPC.
 
 ## 2. In-memory model
 
@@ -45,12 +53,15 @@ classDiagram
         +Vec~String~ packages
     }
     class PatchManager {
+        +register(handler)
         +process()
         +refresh_status()
     }
     class PatchHandler {
         <<trait>>
         +worker()
+        +init()
+        +check_health()
         +resolve_handle(spec)
         +apply(spec, handle)
         +inventory()
@@ -65,7 +76,7 @@ classDiagram
         String package_id
         String version
         String variant
-        String worker
+        HandlerId worker
         Vec~u8~ artifact
     }
     class PatchInstanceReport {
@@ -81,6 +92,7 @@ classDiagram
     PatchManager "1" *-- "0..*" PatchInstance : instances
     PatchManager "1" *-- "0..*" PatchHandler : handlers
     PatchHandler <|.. TetragonHandler
+    PatchHandler <|.. EbpfHandler
     PatchInstance "1" *-- "1" PatchSpec : spec
     PatchInstance "1" *-- "0..1" PatchInstanceReport : report
     PatchInstanceReport *-- Observation

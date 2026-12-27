@@ -53,7 +53,10 @@ from `bin/` using the same user.
 ./gc-detection-agent --storage ./storage
 ```
 
-At startup the agent detects `tetragon/tetragon.sock` under its storage directory
+At startup the VP worker registers native eBPF (when built in), then Tetragon.
+It waits for both attempts before opening the VP gRPC socket and processing
+assignments. A failed registration leaves the other handler available.
+Tetragon defaults to `tetragon/tetragon.sock` under the storage directory
 and uses `/host` for container paths. If Tetragon starts later, restart the agent.
 An explicit `TETRAGON_SOCKET` takes precedence and defaults to native paths.
 Set `TETRAGON_HOST_ROOT=/host` with a custom Docker socket. Press Ctrl+C in the
@@ -134,12 +137,17 @@ last result for that tab. A dash means the tab has not loaded yet.
 | Instances | ListInstances | All tracked revisions with selection and status |
 | Incidents | ListIncidents | Most recent 100 events, newest first |
 | eBPF | ListInstances | Instances filtered on the server by worker |
+| Handlers | ListHandlers | Registration status, last check time and any error for each handler |
+
+Press **7** to check handler health. An `init_failed` handler is unavailable
+until the next startup. A registered handler marked `unhealthy` can recover on
+the next successful inventory or idle health check.
 
 Run these commands from `agents/detection`. Each read returns cached agent
 state. Worker-specific `extendedInfo` contains JSON text.
 
 ```sh
-for rpc in GetPolicy ListPackages ListPatches ListInstances ListIncidents; do
+for rpc in GetPolicy ListPackages ListPatches ListInstances ListIncidents ListHandlers; do
   grpcurl -plaintext -unix -import-path rust -proto vp.proto -d '{}' \
     ../../bin/storage/vp.grpc.sock "vp.v1.VpControl/$rpc"
 done
