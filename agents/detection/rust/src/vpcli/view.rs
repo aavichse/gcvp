@@ -5,15 +5,16 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const TABS: [&str; 6] = [
+const TABS: [&str; 7] = [
     "Policy",
     "Packages",
     "Patches",
     "Instances",
     "Incidents",
     "eBPF",
+    "Handlers",
 ];
-const EBPF_TAB: usize = TABS.len() - 1;
+const EBPF_TAB: usize = 5;
 const HEADINGS: [&str; TABS.len()] = [
     "     #    ASSIGNED PACKAGE     REQUESTED   RESOLUTION",
     " PACKAGE ID          RESULT     VERSION     PATCH ID / ERROR",
@@ -21,6 +22,7 @@ const HEADINGS: [&str; TABS.len()] = [
     " INSTANCE ID   PATCH ID                           STATUS      SELECTION    WORKER ID   WORKER       CHECKED",
     " TIME UTC  ACTION     PATCH ID                           INSTANCE ID   PID      BINARY",
     " PATCH ID                               INSTANCES  LAYOUTS  STATE",
+    " WORKER          STATUS        CHECKED UTC  ERROR",
 ];
 
 enum Detail {
@@ -120,6 +122,21 @@ fn rows(page: Page, tab: usize) -> Vec<Row> {
                     )
                 })
                 .collect()
+        }
+        Page::Handlers(handlers) => {
+            return handlers
+                .into_iter()
+                .map(|health| {
+                    let text = format!(
+                        " {:<15} {:<13} {:<12} {}",
+                        health.worker,
+                        health.status,
+                        clock(health.checked_at_unix),
+                        health.error.as_deref().unwrap_or("-")
+                    );
+                    Row::json(health.worker.clone(), text, json!(health))
+                })
+                .collect();
         }
         Page::Incidents(items) => return incident_rows(items),
         Page::Instances(items) => items,
@@ -385,7 +402,7 @@ impl App {
         }
         let tab = &mut self.tabs[self.active];
         match key {
-            b'1'..=b'6' | b'\t' | b'h' => {
+            b'1'..=b'7' | b'\t' | b'h' => {
                 let index = match key {
                     b'\t' => (self.active + 1) % TABS.len(),
                     b'h' => (self.active + TABS.len() - 1) % TABS.len(),
@@ -541,6 +558,7 @@ impl App {
                         " No tracked instances",
                         " No incidents",
                         " No eBPF patches",
+                        " No handlers reported",
                     ][self.active],
                 );
             }
@@ -562,11 +580,11 @@ impl App {
         } else if self.active == 0 {
             " p load policy   j/k move   Enter JSON   r refresh   q quit"
         } else if self.active == EBPF_TAB {
-            " 1-6 views  j/k move  Enter inventory  r refresh  q quit"
+            " 1-7 views  j/k move  Enter inventory  r refresh  q quit"
         } else if self.inventory_selection().is_some() {
-            " 1-6 views  j/k move  Enter JSON  i eBPF  r reload  q quit"
+            " 1-7 views  j/k move  Enter JSON  i eBPF  r reload  q quit"
         } else {
-            " 1-6 views   j/k move   Enter JSON   r refresh   q quit"
+            " 1-7 views   j/k move   Enter JSON   r refresh   q quit"
         };
         out.push_str(&format!("\x1b[J\x1b[{};1H\x1b[1;36m{help}\x1b[0m", height));
         out

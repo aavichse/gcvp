@@ -24,6 +24,7 @@ enum Page {
     Patches(Vec<api::PackageStatus>),
     Instances(Vec<Value>),
     Incidents(Vec<Value>),
+    Handlers(Vec<api::HandlerHealth>),
 }
 
 type Client = VpControlClient<Channel>;
@@ -94,6 +95,13 @@ async fn fetch(client: &mut Client, tab: usize) -> Result<Page> {
                 .map(serde_json::to_value)
                 .collect::<Result<_, _>>()?,
         ),
+        6 => Page::Handlers(
+            client
+                .list_handlers(api::ListHandlersRequest {})
+                .await?
+                .into_inner()
+                .handlers,
+        ),
         _ => bail!("unknown tab"),
     })
 }
@@ -136,7 +144,7 @@ fn main() -> Result<()> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
-                println!("vp-cli [--socket PATH] [--policy FILE]\n\nDefault socket: $WORK/storage/vp.grpc.sock, then $GC_ROOT/storage/vp.grpc.sock, then ./storage/vp.grpc.sock (installed sbin uses its parent).\n1-6 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit\n1: p previews policy.json (or --policy FILE), y sends via gRPC\n6: eBPF inventory by patch   i: open inventory for the selected patch");
+                println!("vp-cli [--socket PATH] [--policy FILE]\n\nDefault socket: $WORK/storage/vp.grpc.sock, then $GC_ROOT/storage/vp.grpc.sock, then ./storage/vp.grpc.sock (installed sbin uses its parent).\n1-7 or Tab: views   Up/Down: select   Enter: details   r: refresh   q: quit\n1: p previews policy.json (or --policy FILE), y sends via gRPC\n6: eBPF inventory by patch   i: open inventory for the selected patch\n7: handler health");
                 return Ok(());
             }
             Some("--socket") => {
@@ -225,6 +233,31 @@ mod tests {
     }
 
     #[test]
+    fn handler_view_shows_registration_errors_and_check_time() {
+        let mut app = view::App::new("vp.grpc.sock".into());
+        app.key(b'7');
+        app.set_page(
+            6,
+            Ok(Page::Handlers(vec![api::HandlerHealth {
+                worker: "tetragon".into(),
+                status: "init_failed".into(),
+                checked_at_unix: 3661,
+                error: Some("socket unavailable".into()),
+            }])),
+        );
+        let screen = app.render(100, 20);
+        for value in [
+            "Handlers",
+            "tetragon",
+            "init_failed",
+            "01:01:01",
+            "socket unavailable",
+        ] {
+            assert!(screen.contains(value), "{screen}");
+        }
+    }
+
+    #[test]
     fn views_distinguish_desired_and_observed_state() {
         let mut app = view::App::new("vp.grpc.sock".into());
         app.set_page(
@@ -293,6 +326,7 @@ mod tests {
         let mut app = view::App::new("vp.grpc.sock".into());
         app.set_page(0, Ok(Page::Policy(Default::default())));
         app.set_page(5, Ok(Page::Instances(vec![])));
+        app.set_page(6, Ok(Page::Handlers(vec![])));
         app.set_page(
             4,
             Ok(Page::Incidents(vec![json!({"event":"vp-incident","data":{
@@ -309,6 +343,8 @@ mod tests {
         assert!(app.render(110, 24).contains("vp-incident"));
         app.key(b'\t');
         assert!(app.render(110, 24).contains("No eBPF patches"));
+        app.key(b'\t');
+        assert!(app.render(110, 24).contains("No handlers reported"));
         app.key(b'\t');
         assert!(app.render(110, 24).contains("No assigned packages"));
     }
