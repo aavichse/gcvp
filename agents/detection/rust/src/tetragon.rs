@@ -41,10 +41,9 @@ impl TetragonClient {
         let request = api::GetEventsRequest {
             allow_list: vec![api::Filter { policy_names }],
         };
-        let stream = timeout(DEADLINE, self.0.get_events(request))
-            .await
-            .map_err(|_| Status::deadline_exceeded("GetEvents setup timed out"))??;
-        Ok(stream.into_inner())
+        // Tetragon may defer headers until the first matching event. A unary
+        // deadline here would repeatedly cancel healthy, quiet subscriptions.
+        Ok(self.0.get_events(request).await?.into_inner())
     }
 
     pub async fn get_version(&mut self) -> Result<String, Status> {

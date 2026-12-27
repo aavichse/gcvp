@@ -5,6 +5,7 @@ use darust::tetragon::api::fine_guidance_sensors_server::{
 };
 use darust::tetragon::api::*;
 use darust::tetragon::TetragonClient;
+use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Code, Request, Response, Status};
@@ -13,13 +14,21 @@ struct Mock(Result<Vec<TracingPolicyStatus>, Status>);
 
 #[tonic::async_trait]
 impl FineGuidanceSensors for Mock {
-    type GetEventsStream = tokio_stream::Empty<Result<GetEventsResponse, Status>>;
+    type GetEventsStream = tokio_stream::Once<Result<GetEventsResponse, Status>>;
 
     async fn get_events(
         &self,
         _: Request<GetEventsRequest>,
     ) -> Result<Response<Self::GetEventsStream>, Status> {
-        Err(Status::unimplemented("no events"))
+        // Hold back response headers until the first event, past the unary RPC deadline.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        Ok(Response::new(tokio_stream::once(Ok(GetEventsResponse {
+            time: Some(EventTime {
+                seconds: 42,
+                nanos: 0,
+            }),
+            ..Default::default()
+        }))))
     }
 
     async fn add_tracing_policy(
@@ -90,6 +99,14 @@ async fn reads_version_and_policies_over_unix_socket() {
         assert_eq!(client.get_version().await.unwrap(), "v1.8.0");
         assert_eq!(client.list_tracing_policies().await.unwrap(), policies);
     }
+}
+
+#[tokio::test]
+async fn quiet_event_stream_receives_delayed_first_event() {
+    let mut client = connect(Mock(Ok(vec![]))).await;
+    let mut stream = client.events(vec!["demo".into()]).await.unwrap();
+    let event = stream.message().await.unwrap().unwrap();
+    assert_eq!(event.time.unwrap().seconds, 42);
 }
 
 #[tokio::test]

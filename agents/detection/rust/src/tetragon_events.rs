@@ -29,6 +29,7 @@ pub async fn run(socket: PathBuf, mut updates: watch::Receiver<Targets>, reporte
 
 async fn consume(socket: &Path, targets: &Targets, reporter: &Reporter) -> Result<()> {
     let mut client = TetragonClient::connect(socket).await?;
+    log::debug!("Requesting VP event stream for {} policies", targets.len());
     let mut stream = client.events(targets.keys().cloned().collect()).await?;
     log::info!("VP event stream subscribed to {} policies", targets.len());
     while let Some(response) = stream.message().await? {

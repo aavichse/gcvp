@@ -34,7 +34,7 @@ graph TD
 | [package.rs](../../agents/detection/rust/src/package.rs) | Validate the local manifest, select a variant and hash the artifact |
 | [patch.rs](../../agents/detection/rust/src/patch.rs) | Own all instances and one handler per worker type |
 | [tetragon_handler.rs](../../agents/detection/rust/src/tetragon_handler.rs) | Render policy YAML and translate inventory into observations |
-| [tetragon.rs](../../agents/detection/rust/src/tetragon.rs) · [protobuf](../../agents/detection/rust/tetragon.proto) | Connect via `TETRAGON_SOCKET` and issue RPCs with 5 s deadlines |
+| [tetragon.rs](../agents/detection/rust/src/tetragon.rs) · [protobuf](../agents/detection/rust/tetragon.proto) | Allow 5 s for connection and each unary RPC. Keep `GetEvents` open because Tetragon may delay response headers until the first matching event. |
 
 ## 2. In-memory model
 
