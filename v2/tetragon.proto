@@ -1,0 +1,74 @@
+// Subset of https://github.com/cilium/tetragon/blob/v1.8.0/api/v1/tetragon/sensors.proto
+// SPDX-License-Identifier: Apache-2.0
+syntax = "proto3";
+package tetragon;
+
+service FineGuidanceSensors {
+  rpc AddTracingPolicy(AddTracingPolicyRequest) returns (AddTracingPolicyResponse);
+  rpc DeleteTracingPolicy(DeleteTracingPolicyRequest) returns (DeleteTracingPolicyResponse);
+  rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  rpc ListTracingPolicies(ListTracingPoliciesRequest) returns (ListTracingPoliciesResponse);
+}
+
+message AddTracingPolicyRequest {
+  string yaml = 1;
+  string domain = 2;
+}
+message AddTracingPolicyResponse {}
+
+message DeleteTracingPolicyRequest {
+  string name = 1;
+  string namespace = 2;
+  string domain = 3;
+}
+message DeleteTracingPolicyResponse {}
+
+message GetVersionRequest {}
+message GetVersionResponse {
+  string version = 1;
+}
+
+message GetInfoRequest {}
+message GetInfoResponse {
+  message Probe {
+    string name = 1;
+    // Wire-compatible with google.protobuf.BoolValue. Presence distinguishes unknown from false.
+    BoolValue enabled = 2;
+  }
+  repeated Probe probes = 3;
+}
+message BoolValue { bool value = 1; }
+
+message ListTracingPoliciesRequest {}
+message ListTracingPoliciesResponse {
+  repeated TracingPolicyStatus policies = 1;
+}
+enum TracingPolicyState {
+  TP_STATE_UNKNOWN = 0;
+  TP_STATE_ENABLED = 1;
+  TP_STATE_DISABLED = 2;
+  TP_STATE_LOAD_ERROR = 3;
+  TP_STATE_ERROR = 4;
+  TP_STATE_LOADING = 5;
+  TP_STATE_UNLOADING = 6;
+  TP_STATE_SKIPPED = 7;
+  TP_STATE_PARTIALLY_ENABLED = 8;
+}
+enum TracingPolicyMode {
+  TP_MODE_UNKNOWN = 0;
+  TP_MODE_ENFORCE = 1;
+  TP_MODE_MONITOR = 2;
+  TP_MODE_MONITOR_ONLY = 3;
+}
+message TracingPolicyStatus {
+  uint64 id = 1;
+  string name = 2;
+  string namespace = 3;
+  repeated string sensors = 5;
+  string error = 8;
+  TracingPolicyState state = 9;
+  uint64 kernel_memory_bytes = 10;
+  TracingPolicyMode mode = 11;
+  string domain = 13;
+}

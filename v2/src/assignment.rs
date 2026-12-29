@@ -7,6 +7,7 @@
 
 use crate::patch::WorkerKind;
 use crate::policy::{Mode, PatchSelection};
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Assignment {
@@ -77,17 +78,22 @@ impl Reason {
     }
 }
 
-/// A patch after its variant is resolved: one variant, one mode, one file, loaded in Tetragon
-/// as a single tracing policy.
+/// A patch after its variant is resolved: one variant, one mode, one artifact. It is what the
+/// variant's worker is given to load.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
-    /// The name of the tracing policy in Tetragon.
+    /// Its name in the worker.
     pub name: String,
-    /// The worker that holds it.
-    pub worker: WorkerKind,
+    /// The patch ID, `<package>/<patch>`.
+    pub patch: String,
+    /// The package version it was resolved from.
     pub package_version: String,
     pub variant: String,
     pub mode: Mode,
-    /// The file that is loaded, as a path inside the package.
-    pub artifact: String,
+    /// The worker that holds it.
+    pub worker: WorkerKind,
+    /// The variant's file for the mode, as a path on disk.
+    pub file: PathBuf,
+    /// The variant's `options`. Null when there are none.
+    pub options: serde_json::Value,
 }

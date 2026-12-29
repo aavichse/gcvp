@@ -13,20 +13,25 @@
 //! `set_policy` makes a policy the current one and brings the assignments in line with it.
 //! `check` runs on every policy change and on every periodic tick:
 //!
-//! 1. follow up: ask the workers what is loaded, and finish or fail the switches under way;
-//! 2. reconcile: read each package again, resolve each assignment's variant and start a
-//!    switch where the wanted instance is not the active one;
-//! 3. follow up again, so a switch that completes at once is finished in the same check;
-//! 4. retire: remove the instances that are no longer wanted.
+//! 1. health: ask every worker for its health. An unreachable worker is not called again in
+//!    this check;
+//! 2. follow up: ask the workers what is loaded, and finish or fail the switches under way;
+//! 3. reconcile: read each package again, resolve each assignment's variant and start a
+//!    switch where the wanted instance is not the active one. A variant of an unreachable
+//!    worker cannot be resolved;
+//! 4. follow up again, so a switch that completes at once is finished in the same check;
+//! 5. retire: remove the instances that are no longer wanted.
 
 use crate::assignment::{Assignment, Instance, Phase, Reason};
 use crate::package::{self, Package};
 use crate::patch::{Variant, WorkerKind};
 use crate::policy::{Mode, Policy};
-use crate::worker::{InstanceStatus, Worker};
+use crate::worker::{Health, InstanceState, InstanceStatus, Worker, WorkerHealth};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::discriminant;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 #[derive(Default)]
 pub struct PatchManager {
@@ -40,12 +45,28 @@ pub struct PatchManager {
     /// `<storage>/vp`: one directory per package.
     vp_dir: PathBuf,
     workers: Vec<Box<dyn Worker>>,
+    /// What the last check learned about each worker's health.
+    health: BTreeMap<WorkerKind, HealthRecord>,
+}
+
+/// What the patch manager last learned about a worker's health.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HealthRecord {
+    pub health: Health,
+    /// What the worker says about itself.
+    pub description: String,
+    /// When it entered this health.
+    pub since: SystemTime,
+    /// When it was last asked.
+    pub checked: SystemTime,
+    /// How many instances it holds for the agent. None while it cannot say.
+    pub instances: Option<usize>,
 }
 
 /// What resolving an assignment's variant gives.
 enum Wanted {
-    /// The instance to run, and the content of its file.
-    Instance(Instance, Vec<u8>),
+    /// The instance to run.
+    Instance(Instance),
     /// No variant fits this host.
     NotApplicable,
     /// Something needed to decide is missing.
@@ -59,7 +80,7 @@ enum Fit {
 }
 
 /// What the workers hold, by kind. An error means the worker could not answer.
-type Loaded = Vec<(WorkerKind, Result<BTreeMap<String, InstanceStatus>, String>)>;
+type Loaded = Vec<(WorkerKind, Result<BTreeMap<String, InstanceState>, String>)>;
 
 impl PatchManager {
     pub fn new(vp_dir: PathBuf) -> Self {
@@ -86,11 +107,22 @@ impl PatchManager {
         self.check().await;
     }
 
+    /// The health of every registered worker, as of the last check. None before the first.
+    pub fn worker_health(&self) -> Vec<(WorkerKind, Option<&HealthRecord>)> {
+        self.workers
+            .iter()
+            .map(|worker| (worker.kind(), self.health.get(&worker.kind())))
+            .collect()
+    }
+
     /// One pass over every assignment. See the module documentation.
     pub async fn check(&mut self) {
-        let failed = self.follow_up().await;
+        let loaded = self.observe(true).await;
+        let failed = self.follow_up(&loaded);
         self.reconcile(&failed).await;
-        self.follow_up().await;
+        // A switch that completes at once is finished in the same check.
+        let loaded = self.observe(false).await;
+        self.follow_up(&loaded);
         self.retire().await;
         // A package stays only while one of its patches is assigned.
         self.packages
@@ -142,17 +174,50 @@ impl PatchManager {
         }
     }
 
-    /// Ask the workers what is loaded, then finish or fail the switches under way.
-    /// Returns the assignments whose switch failed in this pass, as (package, patch).
-    async fn follow_up(&mut self) -> BTreeSet<(String, String)> {
+    /// Ask every worker what it holds. With `ask_health`, ask its health first and record it:
+    /// that is the health of this check. An unreachable worker is not asked what it holds.
+    async fn observe(&mut self, ask_health: bool) -> Loaded {
+        let Self {
+            workers, health, ..
+        } = self;
+        let now = SystemTime::now();
         let mut loaded: Loaded = Vec::new();
-        for worker in &mut self.workers {
-            let instances = worker.instances().await.map_err(|err| format!("{err:#}"));
-            if let Err(err) = &instances {
-                log::warn!("worker {}: cannot list instances: {err}", worker.kind().name());
+        for worker in workers.iter_mut() {
+            let kind = worker.kind();
+            // The health of this check: asked now, or as recorded when the check started.
+            let reported = match ask_health {
+                true => Some(worker.health().await),
+                false => None,
+            };
+            let unreachable = match &reported {
+                Some(reported) => unreachable_reason(&reported.health),
+                None => health
+                    .get(&kind)
+                    .and_then(|record| unreachable_reason(&record.health)),
             }
-            loaded.push((worker.kind(), instances));
+            .map(str::to_owned);
+            let instances = match unreachable {
+                Some(reason) => Err(reason),
+                None => worker.instances().await.map_err(|err| format!("{err:#}")),
+            };
+            if let Some(mut reported) = reported {
+                // A worker that says it is fine but cannot say what it holds cannot be used.
+                if let Err(err) = &instances {
+                    if unreachable_reason(&reported.health).is_none() {
+                        reported.health = Health::Unreachable(err.clone());
+                    }
+                }
+                let count = instances.as_ref().ok().map(BTreeMap::len);
+                record_health(health, kind, reported, count, now);
+            }
+            loaded.push((kind, instances));
         }
+        loaded
+    }
+
+    /// Finish or fail the switches under way, given what the workers hold.
+    /// Returns the assignments whose switch failed in this pass, as (package, patch).
+    fn follow_up(&mut self, loaded: &Loaded) -> BTreeSet<(String, String)> {
         let mut failed = BTreeSet::new();
         let Self {
             packages, retiring, ..
@@ -162,7 +227,7 @@ impl PatchManager {
                 let before = assignment.clone();
                 // An active instance that is gone or broken no longer protects: install again.
                 if let Some(active) = &assignment.active {
-                    match status(&loaded, active) {
+                    match status(loaded, active) {
                         Some(None) => {
                             log::warn!("{id}/{patch}: active instance {} is no longer loaded", active.name);
                             assignment.active = None;
@@ -175,10 +240,11 @@ impl PatchManager {
                     }
                 }
                 if let Some(candidate) = &assignment.candidate {
-                    match status(&loaded, candidate) {
+                    match status(loaded, candidate) {
                         // The worker cannot answer, or the candidate is still loading.
                         None | Some(Some(InstanceStatus::Loading)) => {}
-                        Some(Some(InstanceStatus::Enabled)) => {
+                        // In effect: enabled, or armed with no target yet.
+                        Some(Some(InstanceStatus::Enabled | InstanceStatus::Armed)) => {
                             retiring.extend(assignment.active.take());
                             assignment.active = assignment.candidate.take();
                             assignment.phase = Phase::Stable;
@@ -215,6 +281,7 @@ impl PatchManager {
             retiring,
             vp_dir,
             workers,
+            health,
             ..
         } = self;
         for (id, package) in packages.iter_mut() {
@@ -234,7 +301,10 @@ impl PatchManager {
                 }
                 let wanted = match &unreadable {
                     Some(err) => Wanted::Unresolved(format!("the package cannot be read: {err}")),
-                    None => resolve(vp_dir, package, &package.assignments[&patch], workers).await,
+                    None => {
+                        let assignment = &package.assignments[&patch];
+                        resolve(vp_dir, package, assignment, workers, health).await
+                    }
                 };
                 let assignment = package
                     .assignments
@@ -261,8 +331,13 @@ impl PatchManager {
             if in_use {
                 continue;
             }
-            let Some(worker) = self.workers.iter_mut().find(|w| w.kind() == instance.worker)
-            else {
+            // An unreachable worker is not called: the removal waits for the next check.
+            let reachable = !self
+                .health
+                .get(&instance.worker)
+                .is_some_and(|record| unreachable_reason(&record.health).is_some());
+            let worker = self.workers.iter_mut().find(|w| w.kind() == instance.worker);
+            let (Some(worker), true) = (worker, reachable) else {
                 remaining.push(instance);
                 continue;
             };
@@ -278,23 +353,84 @@ impl PatchManager {
     }
 }
 
+/// Why a worker cannot be used, when its health is Unreachable.
+fn unreachable_reason(health: &Health) -> Option<&str> {
+    match health {
+        Health::Unreachable(reason) => Some(reason),
+        _ => None,
+    }
+}
+
+/// Keep what a worker reported. A change of health is logged once, when it happens, and
+/// "since" moves only when the worker passes from one health to another.
+fn record_health(
+    records: &mut BTreeMap<WorkerKind, HealthRecord>,
+    kind: WorkerKind,
+    reported: WorkerHealth,
+    instances: Option<usize>,
+    now: SystemTime,
+) {
+    let WorkerHealth {
+        health,
+        description,
+    } = reported;
+    let previous = records.get(&kind);
+    if previous.map(|record| &record.health) != Some(&health) {
+        match &health {
+            Health::Healthy => log::info!("the {} worker is healthy: {description}", kind.name()),
+            Health::Degraded(reason) => {
+                log::warn!("the {} worker is degraded: {reason}", kind.name())
+            }
+            Health::Unreachable(reason) => {
+                log::warn!("the {} worker cannot be reached: {reason}", kind.name())
+            }
+        }
+    }
+    let since = match previous {
+        Some(record) if discriminant(&record.health) == discriminant(&health) => record.since,
+        _ => now,
+    };
+    records.insert(
+        kind,
+        HealthRecord {
+            health,
+            description,
+            since,
+            checked: now,
+            instances,
+        },
+    );
+}
+
 /// What a worker reports for `instance`. None: the worker is missing or could not answer.
 /// Some(None): the worker answered and does not hold it.
 fn status<'a>(loaded: &'a Loaded, instance: &Instance) -> Option<Option<&'a InstanceStatus>> {
     let (_, instances) = loaded.iter().find(|(kind, _)| *kind == instance.worker)?;
-    Some(instances.as_ref().ok()?.get(&instance.name))
+    let state = instances.as_ref().ok()?.get(&instance.name);
+    Some(state.map(|state| &state.status))
 }
 
 /// Whether `variant` fits this host: its worker is available and its `when` holds.
-async fn fits(variant: &Variant, workers: &mut [Box<dyn Worker>]) -> Fit {
+async fn fits(
+    variant: &Variant,
+    workers: &mut [Box<dyn Worker>],
+    health: &BTreeMap<WorkerKind, HealthRecord>,
+) -> Fit {
     let Some(worker) = workers.iter_mut().find(|w| w.kind() == variant.worker) else {
         return match variant.worker {
             // Reserved: there is no eBPF worker, so this is a definite no.
             WorkerKind::Ebpf => Fit::No,
-            // Not connected is missing information, not a no.
+            // Not registered is missing information, not a no.
             kind => Fit::Unknown(format!("the {} worker is not available", kind.name())),
         };
     };
+    // A worker that cannot be reached is missing information too.
+    if let Some(Health::Unreachable(reason)) = health.get(&variant.worker).map(|r| &r.health) {
+        return Fit::Unknown(format!(
+            "the {} worker cannot be reached: {reason}",
+            variant.worker.name()
+        ));
+    }
     let Some(when) = &variant.when else {
         return Fit::Yes;
     };
@@ -311,6 +447,7 @@ async fn resolve(
     package: &Package,
     assignment: &Assignment,
     workers: &mut [Box<dyn Worker>],
+    health: &BTreeMap<WorkerKind, HealthRecord>,
 ) -> Wanted {
     let Some(patch) = package.patches.iter().find(|p| p.name == assignment.patch) else {
         return Wanted::Unresolved(format!(
@@ -328,7 +465,7 @@ async fn resolve(
                     patch.name
                 ));
             };
-            match fits(variant, workers).await {
+            match fits(variant, workers, health).await {
                 Fit::Yes => selected = Some(variant),
                 Fit::No => {}
                 Fit::Unknown(err) => return Wanted::Unresolved(err),
@@ -338,7 +475,7 @@ async fn resolve(
         // the search: a later one must not be preferred by accident.
         None => {
             for variant in &patch.variants {
-                match fits(variant, workers).await {
+                match fits(variant, workers, health).await {
                     Fit::Yes => {
                         selected = Some(variant);
                         break;
@@ -360,19 +497,32 @@ async fn resolve(
             mode.name()
         ));
     };
-    let content = match package.read_artifact(vp_dir, artifact) {
-        Ok(content) => content,
+    // The name follows the content of the file, so it is read here as well as by the worker.
+    let file = match package.artifact_file(vp_dir, artifact) {
+        Ok(file) => file,
         Err(err) => return Wanted::Unresolved(format!("{err:#}")),
     };
-    let instance = Instance {
-        name: instance_name(&package.id, &patch.name, &package.version, mode, &content),
-        worker: variant.worker,
+    let content = match std::fs::read(&file) {
+        Ok(content) => content,
+        Err(err) => return Wanted::Unresolved(format!("read {}: {err}", file.display())),
+    };
+    Wanted::Instance(Instance {
+        name: instance_name(
+            &package.id,
+            &patch.name,
+            &package.version,
+            mode,
+            &content,
+            &variant.options,
+        ),
+        patch: format!("{}/{}", package.id, patch.name),
         package_version: package.version.clone(),
         variant: variant.name.clone(),
         mode,
-        artifact: artifact.to_owned(),
-    };
-    Wanted::Instance(instance, content)
+        worker: variant.worker,
+        file,
+        options: variant.options.clone(),
+    })
 }
 
 /// Move one assignment to its next phase, given what is wanted.
@@ -394,7 +544,7 @@ async fn step(
             assignment.phase = Phase::NotApplicable;
             assignment.error = None;
         }
-        Wanted::Instance(wanted, content) => {
+        Wanted::Instance(wanted) => {
             if assignment
                 .active
                 .as_ref()
@@ -424,7 +574,7 @@ async fn step(
                         retiring.remove(index);
                         Ok(())
                     }
-                    None => load(workers, &wanted, &content).await,
+                    None => load(workers, &wanted).await,
                 };
                 match loaded {
                     Ok(()) => {
@@ -443,11 +593,7 @@ async fn step(
     }
 }
 
-async fn load(
-    workers: &mut [Box<dyn Worker>],
-    instance: &Instance,
-    content: &[u8],
-) -> Result<(), String> {
+async fn load(workers: &mut [Box<dyn Worker>], instance: &Instance) -> Result<(), String> {
     let Some(worker) = workers.iter_mut().find(|w| w.kind() == instance.worker) else {
         return Err(format!(
             "the {} worker is not available",
@@ -455,7 +601,7 @@ async fn load(
         ));
     };
     worker
-        .load(&instance.name, content)
+        .load(instance)
         .await
         .map_err(|err| format!("{err:#}"))
 }
@@ -470,9 +616,19 @@ fn reason(active: Option<&Instance>, wanted: &Instance) -> Reason {
 }
 
 /// The name of an instance in its worker. It changes with the patch, the package version,
-/// the mode and the content of the file, and with nothing else. The variant is not part of
-/// it, so two variants that load the same file in the same mode are the same instance.
-pub fn instance_name(package: &str, patch: &str, version: &str, mode: Mode, file: &[u8]) -> String {
+/// the mode, the content of the file and the options, and with nothing else. The variant is
+/// not part of it, so two variants that load the same file with the same options in the same
+/// mode are the same instance.
+pub fn instance_name(
+    package: &str,
+    patch: &str,
+    version: &str,
+    mode: Mode,
+    file: &[u8],
+    options: &serde_json::Value,
+) -> String {
+    // serde_json writes object keys in sorted order, so equal options give equal text.
+    let options = options.to_string();
     let mut hash = Sha256::new();
     for field in [
         package.as_bytes(),
@@ -480,6 +636,7 @@ pub fn instance_name(package: &str, patch: &str, version: &str, mode: Mode, file
         version.as_bytes(),
         mode.name().as_bytes(),
         file,
+        options.as_bytes(),
     ] {
         // Length first, so that fields cannot run into each other.
         hash.update((field.len() as u64).to_be_bytes());

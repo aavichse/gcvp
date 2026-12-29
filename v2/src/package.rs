@@ -55,9 +55,14 @@ impl Package {
         }
     }
 
+    /// The path on disk of one of this package's files. `relative` is a path from the manifest.
+    pub fn artifact_file(&self, vp_dir: &Path, relative: &str) -> Result<PathBuf> {
+        artifact_path(&vp_dir.join(&self.id), relative)
+    }
+
     /// Read one of this package's files. `relative` is a path from the manifest.
     pub fn read_artifact(&self, vp_dir: &Path, relative: &str) -> Result<Vec<u8>> {
-        let path = artifact_path(&vp_dir.join(&self.id), relative)?;
+        let path = self.artifact_file(vp_dir, relative)?;
         fs::read(&path).with_context(|| format!("read {}", path.display()))
     }
 
@@ -93,6 +98,15 @@ impl Package {
                     variant.name
                 );
                 ensure!(variants.insert(&variant.name), "{label} is defined twice");
+                // A worker answers only the facts of its own namespace.
+                let namespace = format!("{}.", variant.worker.name());
+                for fact in variant.when.iter().flat_map(|when| when.keys()) {
+                    ensure!(
+                        fact.len() > namespace.len() && fact.starts_with(&namespace),
+                        "{label}: fact {fact} is not a {} fact",
+                        variant.worker.name()
+                    );
+                }
                 artifact_path(dir, &variant.artifacts.enforce).with_context(|| label.clone())?;
                 match &variant.artifacts.monitor {
                     Some(monitor) => {
@@ -111,7 +125,8 @@ impl Package {
 
 /// Read and validate the package `id` under `vp_dir`. The result has no assignments.
 ///
-/// A valid package names existing files for every variant in both modes.
+/// A valid package names existing files for every variant in both modes, and each variant's
+/// facts belong to its own worker.
 pub fn load(vp_dir: &Path, id: &str) -> Result<Package> {
     // The ID comes from the policy and becomes a directory name.
     ensure!(is_cve_id(id), "invalid package ID {id:?}, expected CVE-YYYY-NNNN");

@@ -6,7 +6,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::{wrappers::UnixListenerStream, Stream, StreamExt};
@@ -25,6 +25,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// A question only the VP thread can answer, because it owns the patch manager.
 pub(crate) enum Query {
     PolicyStatus(oneshot::Sender<api::GetPolicyStatusResponse>),
+    Status(oneshot::Sender<api::GetStatusResponse>),
 }
 
 impl Query {
@@ -34,8 +35,41 @@ impl Query {
             Query::PolicyStatus(reply) => {
                 let _ = reply.send(policy_status(manager));
             }
+            Query::Status(reply) => {
+                let _ = reply.send(status(manager));
+            }
         }
     }
+}
+
+/// The health of every worker, as of the patch manager's last check.
+pub fn status(manager: &PatchManager) -> api::GetStatusResponse {
+    let unix = |time: SystemTime| {
+        time.duration_since(UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_secs())
+    };
+    let workers = manager
+        .worker_health()
+        .into_iter()
+        .map(|(kind, record)| match record {
+            Some(record) => api::WorkerStatus {
+                worker: kind.name().to_owned(),
+                health: record.health.name().to_owned(),
+                reason: record.health.reason().map(str::to_owned),
+                since_unix: Some(unix(record.since)),
+                checked_unix: Some(unix(record.checked)),
+                description: Some(record.description.clone()),
+                instances: record.instances.map(|count| count as u32),
+            },
+            // Registered, and not asked yet.
+            None => api::WorkerStatus {
+                worker: kind.name().to_owned(),
+                health: "Unknown".to_owned(),
+                ..Default::default()
+            },
+        })
+        .collect();
+    api::GetStatusResponse { workers }
 }
 
 /// The status of every patch in the current policy, with its assignment.
@@ -46,7 +80,10 @@ pub fn policy_status(manager: &PatchManager) -> api::GetPolicyStatusResponse {
         package_version: instance.package_version.clone(),
         variant: instance.variant.clone(),
         mode: instance.mode.name().to_owned(),
-        artifact: instance.artifact.clone(),
+        file: instance.file.display().to_string(),
+        patch: instance.patch.clone(),
+        // Left out when the variant has no options.
+        options: Some(instance.options.to_string()).filter(|_| !instance.options.is_null()),
     };
     let mut patches = Vec::new();
     for (id, package) in &manager.packages {
@@ -95,6 +132,27 @@ async fn serve(path: &Path, queries: mpsc::Sender<Query>) -> anyhow::Result<()> 
 
 struct Control(mpsc::Sender<Query>);
 
+impl Control {
+    /// Ask the VP thread and wait for its answer.
+    async fn query<T>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<T>) -> Query,
+    ) -> Result<Response<T>, Status> {
+        let (reply, answer) = oneshot::channel();
+        self.0.try_send(make(reply)).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => {
+                Status::resource_exhausted("too many queries are waiting")
+            }
+            mpsc::error::TrySendError::Closed(_) => Status::unavailable("the VP thread stopped"),
+        })?;
+        tokio::time::timeout(QUERY_TIMEOUT, answer)
+            .await
+            .map_err(|_| Status::deadline_exceeded("the VP thread is busy"))?
+            .map(Response::new)
+            .map_err(|_| Status::unavailable("the VP thread stopped"))
+    }
+}
+
 #[tonic::async_trait]
 impl VpControl for Control {
     async fn get_info(
@@ -118,20 +176,14 @@ impl VpControl for Control {
         &self,
         _: Request<api::GetPolicyStatusRequest>,
     ) -> Result<Response<api::GetPolicyStatusResponse>, Status> {
-        let (reply, answer) = oneshot::channel();
-        self.0
-            .try_send(Query::PolicyStatus(reply))
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => {
-                    Status::resource_exhausted("too many queries are waiting")
-                }
-                mpsc::error::TrySendError::Closed(_) => Status::unavailable("the VP thread stopped"),
-            })?;
-        tokio::time::timeout(QUERY_TIMEOUT, answer)
-            .await
-            .map_err(|_| Status::deadline_exceeded("the VP thread is busy"))?
-            .map(Response::new)
-            .map_err(|_| Status::unavailable("the VP thread stopped"))
+        self.query(Query::PolicyStatus).await
+    }
+
+    async fn get_status(
+        &self,
+        _: Request<api::GetStatusRequest>,
+    ) -> Result<Response<api::GetStatusResponse>, Status> {
+        self.query(Query::Status).await
     }
 }
 

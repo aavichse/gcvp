@@ -8,6 +8,8 @@ service VpControl {
   rpc SetPolicy(SetPolicyRequest) returns (SetPolicyResponse);
   // The status of every patch in the current policy, with its assignment.
   rpc GetPolicyStatus(GetPolicyStatusRequest) returns (GetPolicyStatusResponse);
+  // The health of every worker, as of the patch manager's last check.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
 }
 
 message GetInfoRequest {}
@@ -66,6 +68,33 @@ message Instance {
   string variant = 4;
   // monitor or enforce.
   string mode = 5;
-  // The file that is loaded, as a path inside the package.
-  string artifact = 6;
+  // The file that is loaded, as a path on disk.
+  string file = 6;
+  // The patch ID, <package>/<patch>.
+  string patch = 7;
+  // The variant's options, as JSON. Absent when there are none.
+  optional string options = 8;
+}
+
+message GetStatusRequest {}
+message GetStatusResponse {
+  // One entry per worker.
+  repeated WorkerStatus workers = 1;
+}
+
+message WorkerStatus {
+  // Its kind, for example tetragon.
+  string worker = 1;
+  // Healthy, Degraded, Unreachable, or Unknown before the first check.
+  string health = 2;
+  // Why it is Degraded or Unreachable.
+  optional string reason = 3;
+  // When it entered this health, in seconds since the Unix epoch.
+  optional uint64 since_unix = 4;
+  // When it was last asked, in seconds since the Unix epoch.
+  optional uint64 checked_unix = 5;
+  // What the worker says about itself.
+  optional string description = 6;
+  // How many instances it holds for the agent. Absent while it cannot say.
+  optional uint32 instances = 7;
 }

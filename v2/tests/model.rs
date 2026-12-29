@@ -5,7 +5,9 @@ mod common;
 use darust::assignment::{Assignment, Instance, Phase, Reason};
 use darust::manager::PatchManager;
 use darust::package::Package;
-use darust::patch::{Variant, VariantArtifacts, When, WorkerKind};
+use darust::patch::{FactValue, Variant, VariantArtifacts, When, WorkerKind};
+use serde_json::Value;
+use std::path::PathBuf;
 use darust::policy::{Mode, PatchSelection};
 
 /// The manifest of section 1.2 of docs/design.md, written as JSON.
@@ -64,13 +66,15 @@ fn the_design_manifest_fits_the_types() {
             Variant {
                 name: "override".into(),
                 worker: WorkerKind::Tetragon,
-                when: Some(When {
-                    uprobe_regs_change: Some(true)
-                }),
+                when: Some(When::from([(
+                    "tetragon.uprobe_regs_change".to_owned(),
+                    FactValue::Bool(true)
+                )])),
                 artifacts: VariantArtifacts {
                     enforce: "artifacts/override-gconv.yaml".into(),
                     monitor: None
                 },
+                options: Value::Null,
             },
             Variant {
                 name: "kill".into(),
@@ -80,6 +84,7 @@ fn the_design_manifest_fits_the_types() {
                     enforce: "artifacts/deny-gconv.yaml".into(),
                     monitor: None
                 },
+                options: Value::Null,
             },
         ]
     );
@@ -103,11 +108,13 @@ fn the_manager_holds_packages_and_a_package_holds_its_assignments() {
         },
         active: Some(Instance {
             name: "vp-cve-2024-2961-block-gconv-module".into(),
-            worker: WorkerKind::Tetragon,
+            patch: "CVE-2024-2961/block-gconv-module".into(),
             package_version: package.version.clone(),
             variant: "override".into(),
             mode: Mode::Enforce,
-            artifact: "artifacts/override-gconv.yaml".into(),
+            worker: WorkerKind::Tetragon,
+            file: PathBuf::from("/storage/vp/CVE-2024-2961/artifacts/override-gconv.yaml"),
+            options: Value::Null,
         }),
         candidate: None,
         reason: Reason::Promote,
@@ -127,17 +134,19 @@ fn the_manager_holds_packages_and_a_package_holds_its_assignments() {
     assert_eq!(stored.requested.mode, Mode::Enforce);
     let active = stored.active.as_ref().unwrap();
     assert_eq!(active.variant, "override");
-    assert_eq!(active.artifact, "artifacts/override-gconv.yaml");
+    assert!(active.file.ends_with("artifacts/override-gconv.yaml"));
     assert!(stored.candidate.is_none());
 }
 
 #[test]
-fn a_variant_can_name_the_ebpf_worker_and_its_own_monitor_file() {
+fn a_variant_can_name_the_ebpf_worker_its_own_monitor_file_and_options() {
     let variant: Variant = serde_json::from_str(
         r#"{
             "name": "native",
             "worker": "ebpf",
-            "artifacts": { "enforce": "artifacts/deny.o", "monitor": "artifacts/observe.o" }
+            "when": { "ebpf.btf": true, "ebpf.kernel": "6.8", "ebpf.cpus": 4 },
+            "artifacts": { "enforce": "artifacts/deny.o", "monitor": "artifacts/observe.o" },
+            "options": { "attach": [{ "type": "uprobe", "symbol": "inflateGetHeader" }] }
         }"#,
     )
     .unwrap();
@@ -146,14 +155,21 @@ fn a_variant_can_name_the_ebpf_worker_and_its_own_monitor_file() {
         variant.artifacts.monitor.as_deref(),
         Some("artifacts/observe.o")
     );
+    // Facts are a map of names to required values.
+    let when = variant.when.unwrap();
+    assert_eq!(when["ebpf.btf"], FactValue::Bool(true));
+    assert_eq!(when["ebpf.kernel"], FactValue::Text("6.8".into()));
+    assert_eq!(when["ebpf.cpus"], FactValue::Number(4));
+    // Options are kept as written, for the worker to read.
+    assert_eq!(variant.options["attach"][0]["symbol"], "inflateGetHeader");
 }
 
 #[test]
-fn unknown_workers_facts_and_fields_are_rejected() {
+fn unknown_workers_and_fields_are_rejected() {
     for json in [
         r#"{"name": "v", "worker": "kprobe", "artifacts": {"enforce": "a"}}"#,
         r#"{"name": "v", "worker": "tetragon", "artifacts": {}}"#,
-        r#"{"name": "v", "worker": "tetragon", "when": {"kernel.version": true}, "artifacts": {"enforce": "a"}}"#,
+        r#"{"name": "v", "worker": "tetragon", "when": {"tetragon.x": [1]}, "artifacts": {"enforce": "a"}}"#,
         r#"{"name": "v", "worker": "tetragon", "mode": "monitor", "artifacts": {"enforce": "a"}}"#,
     ] {
         assert!(serde_json::from_str::<Variant>(json).is_err(), "{json}");

@@ -4,6 +4,7 @@
 
 use crate::policy::Mode;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// One complete mitigation. It loads a single tracing policy.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -52,14 +53,17 @@ pub struct Variant {
     /// Unique within the patch.
     pub name: String,
     pub worker: WorkerKind,
-    /// Host facts that must hold. A variant without it fits whenever its worker is available.
+    /// Facts that must hold. A variant without it fits whenever its worker is available.
     #[serde(default)]
     pub when: Option<When>,
     pub artifacts: VariantArtifacts,
+    /// Settings that only the variant's worker understands. Null when there are none.
+    #[serde(default)]
+    pub options: serde_json::Value,
 }
 
 /// What loads a variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WorkerKind {
     Tetragon,
@@ -76,12 +80,18 @@ impl WorkerKind {
     }
 }
 
-/// Host facts a variant requires. Every fact that is set must hold.
+/// The facts a variant requires, by name, with the value each must have. Every one must hold.
+/// A fact's name starts with the variant's own worker, as in `tetragon.uprobe_regs_change`,
+/// and that worker answers it.
+pub type When = BTreeMap<String, FactValue>;
+
+/// The value a fact must have.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct When {
-    #[serde(default, rename = "tetragon.uprobe_regs_change")]
-    pub uprobe_regs_change: Option<bool>,
+#[serde(untagged)]
+pub enum FactValue {
+    Bool(bool),
+    Number(i64),
+    Text(String),
 }
 
 /// The files of one variant, as paths inside the package.

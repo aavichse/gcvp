@@ -6,6 +6,7 @@
 //! thread has finished.
 
 use crate::manager::PatchManager;
+use crate::tetragon::TetragonWorker;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -106,8 +107,9 @@ fn run(mut stop_rx: Receiver<()>, storage: &Path) {
         }
     };
     runtime.block_on(async {
-        // No worker is registered yet: the Tetragon worker is not implemented.
         let mut manager = PatchManager::new(storage.join(PACKAGES_DIR));
+        // The worker connects when first needed, so Tetragon may start after the agent.
+        manager.register(Box::new(TetragonWorker::new(storage)));
         let mut policies = crate::policy::subscribe();
         // A policy accepted before this thread started is still the desired state.
         if policies.borrow().is_some() {

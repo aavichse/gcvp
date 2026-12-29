@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Run a privileged Tetragon v1.8.0 container until Ctrl+C.
+set -euo pipefail
+
+die() { echo "run-tetragon: $*" >&2; exit 1; }
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+socket=${TETRAGON_SOCKET:-$root/storage/tetragon/tetragon.sock}
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    echo "Usage: $0"
+    echo "Runs Tetragon v1.8.0 with host / mounted read-only at /host."
+    echo "TETRAGON_SOCKET defaults to $root/storage/tetragon/tetragon.sock"
+    exit 0
+fi
+(( $# == 0 )) || die "unexpected arguments (see --help)"
+command -v docker >/dev/null || die "Docker is required"
+[[ -r /sys/kernel/btf/vmlinux ]] || die "host kernel BTF is required"
+[[ $socket == /* && $socket != */ ]] || die "TETRAGON_SOCKET must be an absolute file path"
+dir=$(dirname -- "$socket")
+inside="/run/gc-tetragon/${socket##*/}"
+address="unix://$inside"
+
+# Only the agent user should be able to issue policy commands.
+umask 077
+mkdir -p -- "$dir"
+[[ -O $dir && ! -L $dir && $(stat -c %a -- "$dir") == 700 ]] ||
+    die "use a private socket directory owned by this user (mode 700): $dir"
+[[ ! -e $socket && ! -L $socket ]] || die "socket path already exists: $socket"
+
+host=/
+if [[ $(command -v docker) == /snap/bin/docker ]]; then
+    host=/var/lib/snapd/hostfs
+fi
+id=$(docker run -d --rm --privileged --pid=host --cgroupns=host \
+    --mount "type=bind,src=$host,dst=/host,readonly" \
+    --mount "type=bind,src=/sys/kernel/btf/vmlinux,dst=/var/lib/tetragon/btf,readonly" \
+    --mount "type=bind,src=$(realpath -- "$dir"),dst=/run/gc-tetragon" \
+    quay.io/cilium/tetragon:v1.8.0 --server-address="$address")
+
+cleanup() {
+    trap - EXIT INT TERM
+    if docker stop -t 10 "$id" >/dev/null 2>&1; then
+        [[ ! -S $socket ]] || unlink "$socket"
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+deadline=$((SECONDS + 30))
+until [[ -S $socket ]] && docker exec "$id" tetra --timeout 1s \
+    --server-address="$address" tracingpolicy list >/dev/null 2>&1; do
+    docker inspect "$id" >/dev/null 2>&1 || die "Tetragon exited during startup"
+    if (( SECONDS >= deadline )); then
+        docker logs --tail 30 "$id" >&2 || true
+        die "gRPC readiness timed out"
+    fi
+    sleep 0.2
+done
+if [[ ! -w $socket ]]; then
+    docker exec "$id" chown -h "$(id -u):$(id -g)" "$inside"
+fi
+[[ -w $socket ]] || die "cannot access $socket"
+echo "Tetragon gRPC ready. Start the agent in another terminal:"
+printf 'TETRAGON_SOCKET=%q TETRAGON_HOST_ROOT=/host %q\n' "$socket" "$root/gc-detection-agent"
+echo "Press Ctrl+C to stop Tetragon."
+docker logs -f "$id" &
+wait "$!"

@@ -7,9 +7,12 @@ use common::{GCONV, GCONV_FILES, GCONV_MANIFEST, GCONV_PATCH};
 use darust::assignment::{Assignment, Phase, Reason};
 use darust::grpc::policy_status;
 use darust::manager::{instance_name, PatchManager};
-use darust::patch::{When, WorkerKind};
+use darust::assignment::Instance;
+use darust::patch::{FactValue, When, WorkerKind};
 use darust::policy::{parse, Mode, Policy};
-use darust::worker::{InstanceStatus, Worker};
+use darust::grpc::status as worker_status;
+use darust::worker::{Health, InstanceState, InstanceStatus, Worker, WorkerHealth};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,6 +32,13 @@ struct Fake {
     list_fails: bool,
     /// Every load and removal, in order.
     calls: Vec<String>,
+    /// The instances it was given to load, by name.
+    instances: BTreeMap<String, Instance>,
+    /// The health it reports. None: healthy.
+    health: Option<Health>,
+    /// How many times it was asked for its health, and for what it holds.
+    health_calls: usize,
+    list_calls: usize,
 }
 
 struct FakeWorker(Arc<Mutex<Fake>>);
@@ -39,26 +49,29 @@ impl Worker for FakeWorker {
         WorkerKind::Tetragon
     }
 
-    async fn holds(&mut self, when: &When) -> anyhow::Result<bool> {
-        let Some(required) = when.uprobe_regs_change else {
+    async fn holds(&mut self, facts: &When) -> anyhow::Result<bool> {
+        let Some(required) = facts.get("tetragon.uprobe_regs_change") else {
             return Ok(true);
         };
         match self.0.lock().unwrap().regs_change {
-            Some(actual) => Ok(actual == required),
+            Some(actual) => Ok(FactValue::Bool(actual) == *required),
             None => anyhow::bail!("tetragon.uprobe_regs_change cannot be read"),
         }
     }
 
-    async fn load(&mut self, name: &str, tracing_policy: &[u8]) -> anyhow::Result<()> {
+    async fn load(&mut self, instance: &Instance) -> anyhow::Result<()> {
         let mut fake = self.0.lock().unwrap();
         if let Some(error) = &fake.load_error {
             anyhow::bail!("{error}");
         }
+        let name = &instance.name;
         anyhow::ensure!(!fake.loaded.contains_key(name), "{name} is already loaded");
         fake.calls.push(format!("load {name}"));
         let status = fake.load_status.clone().unwrap_or(InstanceStatus::Enabled);
-        fake.loaded
-            .insert(name.to_owned(), (status, tracing_policy.to_vec()));
+        // The worker is given the file as a path on disk and reads it itself.
+        let content = std::fs::read(&instance.file)?;
+        fake.loaded.insert(name.clone(), (status, content));
+        fake.instances.insert(name.clone(), instance.clone());
         Ok(())
     }
 
@@ -70,13 +83,30 @@ impl Worker for FakeWorker {
         Ok(())
     }
 
-    async fn instances(&mut self) -> anyhow::Result<BTreeMap<String, InstanceStatus>> {
-        let fake = self.0.lock().unwrap();
+    async fn health(&mut self) -> WorkerHealth {
+        let mut fake = self.0.lock().unwrap();
+        fake.health_calls += 1;
+        WorkerHealth {
+            health: fake.health.clone().unwrap_or(Health::Healthy),
+            description: "a fake worker".into(),
+        }
+    }
+
+    async fn instances(&mut self) -> anyhow::Result<BTreeMap<String, InstanceState>> {
+        let mut fake = self.0.lock().unwrap();
+        fake.list_calls += 1;
         anyhow::ensure!(!fake.list_fails, "cannot list instances");
         Ok(fake
             .loaded
             .iter()
-            .map(|(name, (status, _))| (name.clone(), status.clone()))
+            .map(|(name, (status, _))| {
+                let state = InstanceState {
+                    status: status.clone(),
+                    attached: 1,
+                    targets: 1,
+                };
+                (name.clone(), state)
+            })
             .collect())
     }
 }
@@ -124,16 +154,18 @@ impl Host {
         &self.manager.packages[GCONV].assignments[GCONV_PATCH]
     }
 
-    /// Phase, reason, and the variant and file of the active instance.
+    /// Phase, reason, and the variant and file of the active instance. The file is given
+    /// relative to the package directory.
     fn state(&self) -> (Phase, Reason, Option<(&str, &str)>) {
         let assignment = self.assignment();
+        let package_dir = self.vp_dir.join(GCONV);
         (
             assignment.phase,
             assignment.reason,
-            assignment
-                .active
-                .as_ref()
-                .map(|active| (active.variant.as_str(), active.artifact.as_str())),
+            assignment.active.as_ref().map(|active| {
+                let file = active.file.strip_prefix(&package_dir).unwrap();
+                (active.variant.as_str(), file.to_str().unwrap())
+            }),
         )
     }
 
@@ -161,7 +193,7 @@ fn gconv_policy(mode: &str, variant: Option<&str>) -> Policy {
 
 /// The instance names of the gconv patch, version 2.0.0.
 fn name(mode: Mode, content: &str) -> String {
-    instance_name(GCONV, GCONV_PATCH, "2.0.0", mode, content.as_bytes())
+    instance_name(GCONV, GCONV_PATCH, "2.0.0", mode, content.as_bytes(), &Value::Null)
 }
 fn monitor() -> String {
     name(Mode::Monitor, "observe")
@@ -185,12 +217,19 @@ fn an_instance_name_follows_the_patch_version_mode_and_file() {
     for other in [
         name(Mode::Enforce, "observe"),
         name(Mode::Monitor, "other content"),
-        instance_name(GCONV, GCONV_PATCH, "2.0.1", Mode::Monitor, b"observe"),
-        instance_name(GCONV, "other-patch", "2.0.0", Mode::Monitor, b"observe"),
-        instance_name("CVE-2024-0582", GCONV_PATCH, "2.0.0", Mode::Monitor, b"observe"),
+        instance_name(GCONV, GCONV_PATCH, "2.0.1", Mode::Monitor, b"observe", &Value::Null),
+        instance_name(GCONV, "other-patch", "2.0.0", Mode::Monitor, b"observe", &Value::Null),
+        instance_name("CVE-2024-0582", GCONV_PATCH, "2.0.0", Mode::Monitor, b"observe", &Value::Null),
+        // Options are part of the name, whatever the order of their keys.
+        instance_name(GCONV, GCONV_PATCH, "2.0.0", Mode::Monitor, b"observe", &serde_json::json!({"a": 1})),
     ] {
         assert_ne!(base, other);
     }
+    let options = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    assert_eq!(
+        instance_name(GCONV, GCONV_PATCH, "2.0.0", Mode::Monitor, b"x", &options(r#"{"a": 1, "b": [2]}"#)),
+        instance_name(GCONV, GCONV_PATCH, "2.0.0", Mode::Monitor, b"x", &options(r#"{"b": [2], "a": 1}"#)),
+    );
 }
 
 #[tokio::test]
@@ -211,10 +250,15 @@ async fn a_new_patch_is_installed() {
     assert_eq!(active.mode, Mode::Monitor);
     assert_eq!(active.package_version, "2.0.0");
     assert_eq!(active.worker, WorkerKind::Tetragon);
+    assert_eq!(active.patch, "CVE-2024-2961/block-gconv-module");
+    assert_eq!(active.file, host.vp_dir.join(GCONV).join(OBSERVE));
+    assert_eq!(active.options, Value::Null);
 
-    // The worker holds exactly that instance, loaded from the monitor file.
+    // The worker holds exactly that instance, loaded from the monitor file, and it was
+    // given the instance itself.
     assert_eq!(host.loaded(), [monitor()]);
     assert_eq!(host.fake().loaded[&monitor()].1, b"observe");
+    assert_eq!(&host.fake().instances[&monitor()], active);
     assert_eq!(host.manager.policy.as_ref().unwrap().revision, 1);
 }
 
@@ -350,7 +394,7 @@ async fn a_new_package_version_is_a_new_instance() {
     common::write_package(&host.vp_dir, GCONV, &manifest, GCONV_FILES);
     host.manager.check().await;
 
-    let newer = instance_name(GCONV, GCONV_PATCH, "2.1.0", Mode::Monitor, b"observe");
+    let newer = instance_name(GCONV, GCONV_PATCH, "2.1.0", Mode::Monitor, b"observe", &Value::Null);
     assert_eq!(
         host.state(),
         (Phase::Stable, Reason::Reselect, Some(("override", OBSERVE)))
@@ -592,26 +636,78 @@ async fn an_active_instance_that_disappears_is_installed_again() {
 }
 
 #[tokio::test]
-async fn a_worker_that_cannot_answer_changes_nothing() {
+async fn a_worker_that_cannot_be_reached_is_missing_information() {
     let mut host = Host::new(Some(true));
     host.set("monitor", None).await;
 
-    // The candidate is loaded, but nobody can say whether it is enabled.
+    // Nothing is loaded and nothing is removed while the worker cannot answer.
     host.fake().list_fails = true;
     host.set("enforce", None).await;
+    let (phase, _, active) = host.state();
+    assert_eq!(phase, Phase::Unresolved);
+    assert_eq!(active, Some(("override", OBSERVE)));
     assert_eq!(
-        host.state(),
-        (Phase::Switching, Reason::Promote, Some(("override", OBSERVE)))
+        host.assignment().error.as_deref(),
+        Some("the tetragon worker cannot be reached: cannot list instances")
     );
-    assert_eq!(host.loaded().len(), 2);
+    assert!(host.assignment().candidate.is_none());
+    assert_eq!(host.loaded(), [monitor()]);
 
+    // Dropping the patch waits too: the instance is removed once the worker answers.
     host.fake().list_fails = false;
     host.manager.check().await;
     assert_eq!(
         host.state(),
         (Phase::Stable, Reason::Promote, Some(("override", OVERRIDE)))
     );
+    assert!(host.assignment().error.is_none());
     assert_eq!(host.loaded(), [enforce_override()]);
+}
+
+#[tokio::test]
+async fn an_armed_candidate_completes_the_switch() {
+    // Armed: ready, with no target on the host yet. It is in effect.
+    let mut host = Host::new(Some(true));
+    host.fake().load_status = Some(InstanceStatus::Armed);
+    host.set("monitor", None).await;
+    assert_eq!(
+        host.state(),
+        (Phase::Stable, Reason::Install, Some(("override", OBSERVE)))
+    );
+
+    host.set("enforce", None).await;
+    assert_eq!(
+        host.state(),
+        (Phase::Stable, Reason::Promote, Some(("override", OVERRIDE)))
+    );
+    assert_eq!(host.loaded(), [enforce_override()]);
+}
+
+#[tokio::test]
+async fn options_reach_the_worker_and_changing_them_is_a_new_instance() {
+    let mut host = Host::new(Some(true));
+    let with_options = |hook: &str| {
+        GCONV_MANIFEST.replace(
+            "          enforce: artifacts/deny-gconv.yaml\n",
+            &format!("          enforce: artifacts/deny-gconv.yaml\n        options: {{hook: {hook}, depth: 2}}\n"),
+        )
+    };
+    common::write_package(&host.vp_dir, GCONV, &with_options("entry"), GCONV_FILES);
+    host.set("enforce", Some("kill")).await;
+
+    let options = serde_json::json!({"hook": "entry", "depth": 2});
+    let first = instance_name(GCONV, GCONV_PATCH, "2.0.0", Mode::Enforce, b"kill", &options);
+    assert_eq!(host.assignment().active.as_ref().unwrap().name, first);
+    assert_eq!(host.fake().instances[&first].options, options);
+
+    // Same file, other options: another instance, and the first one is removed.
+    common::write_package(&host.vp_dir, GCONV, &with_options("return"), GCONV_FILES);
+    host.manager.check().await;
+    let options = serde_json::json!({"hook": "return", "depth": 2});
+    let second = instance_name(GCONV, GCONV_PATCH, "2.0.0", Mode::Enforce, b"kill", &options);
+    assert_ne!(first, second);
+    assert_eq!(host.state().1, Reason::Reselect);
+    assert_eq!(host.loaded(), [second]);
 }
 
 #[tokio::test]
@@ -632,7 +728,9 @@ async fn without_a_worker_a_tetragon_patch_is_unresolved() {
 #[tokio::test]
 async fn an_ebpf_only_patch_is_not_applicable() {
     let mut host = Host::new(Some(true));
-    let manifest = GCONV_MANIFEST.replace("worker: tetragon", "worker: ebpf");
+    let manifest = GCONV_MANIFEST
+        .replace("worker: tetragon", "worker: ebpf")
+        .replace("tetragon.uprobe_regs_change", "ebpf.btf");
     common::write_package(&host.vp_dir, GCONV, &manifest, GCONV_FILES);
 
     host.set("enforce", None).await;
@@ -698,8 +796,8 @@ patches:
     let pbuf = &io_uring["block-pbuf-ring"];
     let all = &io_uring["block-io-uring"];
     assert_eq!((pbuf.phase, all.phase), (Phase::Stable, Phase::Stable));
-    assert_eq!(pbuf.active.as_ref().unwrap().artifact, "artifacts/deny.yaml");
-    assert_eq!(all.active.as_ref().unwrap().artifact, "artifacts/observe-all.yaml");
+    assert!(pbuf.active.as_ref().unwrap().file.ends_with("artifacts/deny.yaml"));
+    assert!(all.active.as_ref().unwrap().file.ends_with("artifacts/observe-all.yaml"));
     assert_eq!(host.assignment().phase, Phase::Unresolved);
     assert_eq!(host.loaded().len(), 2);
 
@@ -755,13 +853,18 @@ async fn the_policy_status_reports_each_patch_with_its_assignment() {
     assert_eq!(active.package_version, "2.0.0");
     assert_eq!(active.variant, "override");
     assert_eq!(active.mode, "monitor");
-    assert_eq!(active.artifact, OBSERVE);
+    assert_eq!(active.patch, "CVE-2024-2961/block-gconv-module");
+    assert_eq!(
+        active.file,
+        host.vp_dir.join(GCONV).join(OBSERVE).display().to_string()
+    );
+    assert_eq!(active.options, None);
 
     let candidate = assignment.candidate.as_ref().unwrap();
     assert_eq!(candidate.name, enforce_kill());
     assert_eq!(candidate.variant, "kill");
     assert_eq!(candidate.mode, "enforce");
-    assert_eq!(candidate.artifact, KILL);
+    assert!(candidate.file.ends_with(KILL));
     assert!(status.retiring.is_empty());
 
     // An instance that cannot be removed is reported as awaiting removal.
@@ -790,4 +893,132 @@ async fn the_policy_status_reports_each_patch_with_its_assignment() {
     assert_eq!(assignment.reason, "Rollback");
     assert_eq!(assignment.error.as_deref(), Some("rejected"));
     assert_eq!(assignment.active.as_ref().unwrap().name, enforce_kill());
+}
+
+#[tokio::test]
+async fn health_is_asked_first_and_an_unreachable_worker_is_not_called_again() {
+    let mut host = Host::new(Some(true));
+    host.set("monitor", None).await;
+
+    let before = (host.fake().health_calls, host.fake().list_calls, host.calls().len());
+    host.fake().health = Some(Health::Unreachable("the daemon is down".into()));
+    host.set("enforce", None).await;
+
+    // Asked once for its health, and for nothing else: no listing, no load, no removal.
+    let after = (host.fake().health_calls, host.fake().list_calls, host.calls().len());
+    assert_eq!(after, (before.0 + 1, before.1, before.2));
+
+    // Missing information: the patch is unresolved and what is loaded stays.
+    let (phase, _, active) = host.state();
+    assert_eq!(phase, Phase::Unresolved);
+    assert_eq!(active, Some(("override", OBSERVE)));
+    assert_eq!(
+        host.assignment().error.as_deref(),
+        Some("the tetragon worker cannot be reached: the daemon is down")
+    );
+    assert_eq!(host.loaded(), [monitor()]);
+
+    // A removal waits too.
+    host.set_empty().await;
+    assert_eq!(host.manager.retiring.len(), 1);
+    assert_eq!(host.loaded(), [monitor()]);
+
+    // It is asked again on the next check, and recovers without anything else.
+    host.fake().health = None;
+    host.manager.check().await;
+    assert!(host.manager.retiring.is_empty());
+    assert!(host.loaded().is_empty());
+}
+
+#[tokio::test]
+async fn a_degraded_worker_is_still_used() {
+    let mut host = Host::new(Some(true));
+    host.fake().health = Some(Health::Degraded("events are not delivered".into()));
+    host.set("enforce", None).await;
+    assert_eq!(
+        host.state(),
+        (Phase::Stable, Reason::Install, Some(("override", OVERRIDE)))
+    );
+
+    let (kind, record) = host.manager.worker_health().remove(0);
+    let record = record.unwrap();
+    assert_eq!(kind, WorkerKind::Tetragon);
+    assert_eq!(record.health, Health::Degraded("events are not delivered".into()));
+    assert_eq!(record.instances, Some(1));
+}
+
+#[tokio::test]
+async fn the_health_record_keeps_since_until_the_health_changes() {
+    let mut host = Host::new(Some(true));
+    // Registered, and not asked yet.
+    assert!(host.manager.worker_health()[0].1.is_none());
+    assert_eq!(worker_status(&host.manager).workers[0].health, "Unknown");
+
+    host.manager.check().await;
+    let first = host.manager.worker_health()[0].1.unwrap().clone();
+    assert_eq!(first.health, Health::Healthy);
+    assert_eq!(first.description, "a fake worker");
+    assert_eq!(first.instances, Some(0));
+    assert_eq!(first.since, first.checked);
+
+    // Same health on the next check: "since" stays, "checked" moves.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    host.manager.check().await;
+    let second = host.manager.worker_health()[0].1.unwrap().clone();
+    assert_eq!(second.since, first.since);
+    assert!(second.checked > first.checked);
+
+    // Another health: "since" moves. A new reason alone does not move it.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    host.fake().health = Some(Health::Unreachable("down".into()));
+    host.manager.check().await;
+    let down = host.manager.worker_health()[0].1.unwrap().clone();
+    assert!(down.since > second.since);
+    assert_eq!(down.instances, None, "it cannot say what it holds");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    host.fake().health = Some(Health::Unreachable("still down".into()));
+    host.manager.check().await;
+    let still = host.manager.worker_health()[0].1.unwrap().clone();
+    assert_eq!(still.since, down.since);
+    assert_eq!(still.health, Health::Unreachable("still down".into()));
+}
+
+#[tokio::test]
+async fn a_healthy_worker_that_cannot_list_counts_as_unreachable() {
+    let mut host = Host::new(Some(true));
+    host.fake().list_fails = true;
+    host.manager.check().await;
+    let record = host.manager.worker_health()[0].1.unwrap().clone();
+    assert_eq!(record.health, Health::Unreachable("cannot list instances".into()));
+    assert_eq!(record.instances, None);
+}
+
+#[tokio::test]
+async fn the_worker_status_reports_health_reason_times_and_instances() {
+    let mut host = Host::new(Some(true));
+    host.set("monitor", None).await;
+
+    let status = worker_status(&host.manager);
+    let [worker] = status.workers.as_slice() else {
+        panic!("expected one worker: {status:?}")
+    };
+    assert_eq!(worker.worker, "tetragon");
+    assert_eq!(worker.health, "Healthy");
+    assert_eq!(worker.reason, None);
+    assert_eq!(worker.description.as_deref(), Some("a fake worker"));
+    // One instance was loaded during the check; the count is from the last listing.
+    assert_eq!(worker.instances, Some(1));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (since, checked) = (worker.since_unix.unwrap(), worker.checked_unix.unwrap());
+    assert!(since <= checked && checked <= now && now - checked < 60);
+
+    host.fake().health = Some(Health::Unreachable("the daemon is down".into()));
+    host.manager.check().await;
+    let status = worker_status(&host.manager);
+    assert_eq!(status.workers[0].health, "Unreachable");
+    assert_eq!(status.workers[0].reason.as_deref(), Some("the daemon is down"));
+    assert_eq!(status.workers[0].instances, None);
 }

@@ -3,29 +3,68 @@
 use anyhow::{anyhow, bail, Context, Result};
 use darust::grpc::api::{
     vp_control_client::VpControlClient, GetInfoRequest, GetPolicyStatusRequest,
-    GetPolicyStatusResponse, Instance, SetPolicyRequest,
+    GetPolicyStatusResponse, GetStatusRequest, GetStatusResponse, Instance, SetPolicyRequest,
 };
 use std::env;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tonic::transport::Channel;
 
 const USAGE: &str = "usage: vp-cli [-s|--socket PATH] COMMAND\n\n\
 Commands:\n  \
 get-info            Check that the agent answers\n  \
 set-policy FILE     Replace the agent's policy with the JSON policy in FILE\n  \
-get-policy-status   Show every patch in the current policy, with its assignment\n\n\
+get-policy-status   Show every patch in the current policy, with its assignment\n  \
+get-status          Show the health of every worker\n\n\
 Default socket: storage/vp.grpc.sock under $WORK, then $GC_ROOT, then the current directory.";
 
 enum Command {
     GetInfo,
     SetPolicy(PathBuf),
     GetPolicyStatus,
+    GetStatus,
+}
+
+/// How long ago `unix` was, in the largest two units.
+fn ago(unix: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since_epoch| since_epoch.as_secs());
+    let seconds = now.saturating_sub(unix);
+    match seconds {
+        0..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m {}s ago", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m ago", seconds / 3600, seconds % 3600 / 60),
+    }
+}
+
+/// One block per worker: its health, then what it says about itself.
+fn print_worker_status(status: &GetStatusResponse) {
+    if status.workers.is_empty() {
+        println!("no worker is registered");
+    }
+    for worker in &status.workers {
+        let since = worker.since_unix.map_or(String::new(), |t| format!(" since {}", ago(t)));
+        let checked = worker
+            .checked_unix
+            .map_or(String::new(), |t| format!(" (checked {})", ago(t)));
+        println!("{}: {}{since}{checked}", worker.worker, worker.health);
+        if let Some(reason) = &worker.reason {
+            println!("  reason:      {reason}");
+        }
+        if let Some(description) = &worker.description {
+            println!("  description: {description}");
+        }
+        if let Some(instances) = worker.instances {
+            println!("  instances:   {instances}");
+        }
+    }
 }
 
 fn describe(i: &Instance) -> String {
     format!(
-        "{}\n               variant {}, {}, {}, package version {}, worker {}",
-        i.name, i.variant, i.mode, i.artifact, i.package_version, i.worker
+        "{}\n               variant {}, {}, package version {}, worker {}\n               {}",
+        i.name, i.variant, i.mode, i.package_version, i.worker, i.file
     )
 }
 
@@ -121,6 +160,15 @@ async fn run(socket: PathBuf, command: Command) -> Result<()> {
                 .into_inner();
             print_status(&status);
         }
+        Command::GetStatus => {
+            let status = connect(&socket)
+                .await?
+                .get_status(GetStatusRequest {})
+                .await
+                .map_err(|status| anyhow!("{}", status.message()))?
+                .into_inner();
+            print_worker_status(&status);
+        }
     }
     Ok(())
 }
@@ -142,6 +190,7 @@ fn main() -> Result<()> {
             }
             "get-info" if command.is_none() => command = Some(Command::GetInfo),
             "get-policy-status" if command.is_none() => command = Some(Command::GetPolicyStatus),
+            "get-status" if command.is_none() => command = Some(Command::GetStatus),
             "set-policy" if command.is_none() => {
                 command = Some(Command::SetPolicy(PathBuf::from(
                     args.next().context("set-policy requires a file")?,

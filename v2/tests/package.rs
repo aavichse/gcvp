@@ -198,3 +198,14 @@ patches:
     ))
     .contains("the package has no patch"));
 }
+
+#[test]
+fn a_fact_belongs_to_the_variants_own_worker() {
+    for fact in ["ebpf.btf", "kernel.version", "tetragon", "tetragon.", "uprobe_regs_change"] {
+        let manifest = GCONV_MANIFEST.replace("tetragon.uprobe_regs_change", fact);
+        assert!(
+            rejected(&manifest).contains(&format!("fact {fact} is not a tetragon fact")),
+            "{fact}"
+        );
+    }
+}

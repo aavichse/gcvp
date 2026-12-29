@@ -8,7 +8,7 @@ VP := bin/storage/vp
 ARCHIVES := $(patsubst $(EXAMPLES)/%,$(VP)/%,$(wildcard $(EXAMPLES)/CVE-*.tar.gz))
 
 .PHONY: all gc-detection-agent vp-cli packages test clean FORCE
-all: gc-detection-agent vp-cli packages
+all: gc-detection-agent vp-cli bin/run-tetragon packages
 
 gc-detection-agent: bin/gc-detection-agent
 vp-cli: bin/vp-cli
@@ -36,6 +36,10 @@ target/release/vpcli: FORCE
 bin/vp-cli: target/release/vpcli Makefile
 	install -D -m 755 $< $@
 
+# Starts Tetragon in Docker, for development.
+bin/run-tetragon: run-tetragon
+	install -D -m 755 $< $@
+
 packages: $(ARCHIVES)
 
 # Copy the archive, then extract it into a directory named after the package.
@@ -50,6 +54,6 @@ test:
 	$(CARGO) test $(CARGO_FLAGS)
 
 clean:
-	$(RM) bin/gc-detection-agent bin/vp-cli
+	$(RM) bin/gc-detection-agent bin/vp-cli bin/run-tetragon
 	$(RM) $(ARCHIVES)
 	$(RM) -r $(ARCHIVES:.tar.gz=)
