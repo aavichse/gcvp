@@ -4,7 +4,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use darust::grpc::api::{
     vp_control_client::VpControlClient, GetIncidentsRequest, GetIncidentsResponse, GetInfoRequest,
     GetPolicyStatusRequest, GetPolicyStatusResponse, GetReportRequest, GetReportResponse,
-    GetStatusRequest, GetStatusResponse, Incident, Instance, ProcessInfo, SetPolicyRequest,
+    GetStatusRequest, GetStatusResponse, HostStatus, Incident, Instance, ProcessInfo, SetPolicyRequest,
 };
 use std::collections::BTreeMap;
 use std::env;
@@ -17,7 +17,7 @@ Commands:\n  \
 get-info            Check that the agent answers\n  \
 set-policy FILE     Replace the agent's policy with the JSON policy in FILE\n  \
 get-policy-status   Show every patch in the current policy, with its assignment\n  \
-get-status          Show the health of every worker\n  \
+get-status          Show the host and the health of every worker\n  \
 get-report [PATCH]  Show what each patch's instances did: counters and recent incidents.\n                      \
 PATCH is a patch ID, <package>/<patch>; without it, every patch\n  \
 get-incidents [PATCH] [--after N] [--follow]\n                      \
@@ -187,8 +187,30 @@ fn ago(unix: u64) -> String {
     }
 }
 
-/// One block per worker: its health, then what it says about itself.
+/// The host as the agent last read it: what the host facts of a variant are compared with.
+fn print_host(host: &HostStatus) {
+    if let Some(error) = &host.error {
+        println!("host: cannot be read: {error}");
+        return;
+    }
+    println!("host: kernel {}, {}", host.kernel, host.arch);
+    if let Some((id, like)) = host.distro.split_first() {
+        let like = match like {
+            [] => String::new(),
+            like => format!(" (like {})", like.join(", ")),
+        };
+        println!("  distro:      {id}{like}");
+    }
+    if let Some(version) = &host.distro_version {
+        println!("  version:     {version}");
+    }
+}
+
+/// The host, then one block per worker: its health, then what it says about itself.
 fn print_worker_status(status: &GetStatusResponse) {
+    if let Some(host) = &status.host {
+        print_host(host);
+    }
     if status.workers.is_empty() {
         println!("no worker is registered");
     }

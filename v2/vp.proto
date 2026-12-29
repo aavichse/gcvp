@@ -8,7 +8,7 @@ service VpControl {
   rpc SetPolicy(SetPolicyRequest) returns (SetPolicyResponse);
   // The status of every patch in the current policy, with its assignment.
   rpc GetPolicyStatus(GetPolicyStatusRequest) returns (GetPolicyStatusResponse);
-  // The health of every worker, as of the patch manager's last check.
+  // The host, and the health of every worker, as of the patch manager's last check.
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
   // What each patch's instances did: their counters and their recent incidents, as of the
   // patch manager's last check.
@@ -88,6 +88,21 @@ message GetStatusRequest {}
 message GetStatusResponse {
   // One entry per worker.
   repeated WorkerStatus workers = 1;
+  // What the agent last read about the host, for the host facts. Absent before the first check.
+  optional HostStatus host = 2;
+}
+
+message HostStatus {
+  // The kernel release, as uname gives it.
+  string kernel = 1;
+  // The machine, as uname gives it.
+  string arch = 2;
+  // ID of os-release, then the entries of ID_LIKE.
+  repeated string distro = 3;
+  // VERSION_ID of os-release. Absent when the host has none.
+  optional string distro_version = 4;
+  // Why the host could not be read. Absent when it was; the other fields are then empty.
+  optional string error = 5;
 }
 
 message WorkerStatus {

@@ -7,6 +7,7 @@ use common::{GCONV, GCONV_FILES, GCONV_MANIFEST, GCONV_PATCH};
 use darust::assignment::{Assignment, Phase, Reason};
 use darust::grpc::api::{vp_control_client::VpControlClient, GetIncidentsRequest};
 use darust::grpc::{incidents as read_ring, policy_status, report};
+use darust::host::Host as Machine;
 use darust::manager::{instance_name, PatchManager};
 use darust::assignment::Instance;
 use darust::patch::{FactValue, When, WorkerKind};
@@ -48,6 +49,8 @@ struct Fake {
     counters: BTreeMap<String, Counters>,
     /// The channel it was given for its incidents.
     sender: Option<IncidentSender>,
+    /// The names of the facts it was asked about, one entry per question.
+    asked: Vec<Vec<String>>,
 }
 
 struct FakeWorker(Arc<Mutex<Fake>>);
@@ -59,6 +62,7 @@ impl Worker for FakeWorker {
     }
 
     async fn holds(&mut self, facts: &When) -> anyhow::Result<bool> {
+        self.0.lock().unwrap().asked.push(facts.keys().cloned().collect());
         let Some(required) = facts.get("tetragon.uprobe_regs_change") else {
             return Ok(true);
         };
@@ -1679,4 +1683,193 @@ async fn incidents_are_read_and_streamed_live_over_grpc() {
         last.extend(batch.incidents.iter().map(|i| i.sequence));
     }
     assert_eq!(last, [5]);
+}
+
+/// An Ubuntu 24.04 machine: x86_64, kernel 6.17, like Debian.
+fn ubuntu() -> Machine {
+    Machine::from_os_release(
+        "6.17.0-1033-oem".into(),
+        "x86_64".into(),
+        "ID=ubuntu\nID_LIKE=debian\nVERSION_ID=\"24.04\"\n",
+    )
+}
+
+/// Write the gconv package with these `when` maps on its two variants, `override` then `kill`.
+fn write_when(host: &Host, first: &str, second: &str) {
+    let manifest = GCONV_MANIFEST
+        .replace("when: {tetragon.uprobe_regs_change: true}", &format!("when: {first}"))
+        .replace(
+            "      - name: kill\n        worker: tetragon\n",
+            &format!("      - name: kill\n        worker: tetragon\n        when: {second}\n"),
+        );
+    assert!(manifest.contains(first) && manifest.contains(second));
+    common::write_package(&host.vp_dir, GCONV, &manifest, GCONV_FILES);
+}
+
+#[tokio::test]
+async fn the_first_variant_whose_host_facts_hold_is_selected() {
+    let mut host = Host::new(Some(true));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    write_when(
+        &host,
+        "{host.arch: [x86_64, aarch64], host.distro: [rhel, fedora], host.distro_version: \">=8\"}",
+        "{host.arch: x86_64, host.distro: debian, host.kernel: \">=5.15\"}",
+    );
+    host.set("enforce", None).await;
+    assert_eq!(host.state(), (Phase::Stable, Reason::Install, Some(("kill", KILL))));
+
+    // The package now prefers this host: the next check selects the earlier variant.
+    write_when(
+        &host,
+        "{host.distro: ubuntu, host.distro_version: \">=22.04 <26\"}",
+        "{host.distro: debian}",
+    );
+    host.manager.check().await;
+    assert_eq!(host.state(), (Phase::Stable, Reason::Reselect, Some(("override", OVERRIDE))));
+    assert_eq!(host.loaded(), [enforce_override()]);
+
+    // The worker was asked about none of it.
+    assert!(host.fake().asked.is_empty(), "{:?}", host.fake().asked);
+}
+
+#[tokio::test]
+async fn a_patch_whose_variants_are_for_other_hosts_is_not_applicable() {
+    let mut host = Host::new(Some(true));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    write_when(&host, "{host.arch: aarch64}", "{host.kernel: \"<5.15\"}");
+    host.set("enforce", None).await;
+    assert_eq!(host.state(), (Phase::NotApplicable, Reason::Install, None));
+    assert!(host.loaded().is_empty());
+
+    // A variant named by the policy must fit as well.
+    host.set("enforce", Some("kill")).await;
+    assert_eq!(host.assignment().phase, Phase::NotApplicable);
+
+    // An instance that no longer fits its host is removed: here, after a kernel upgrade.
+    write_when(&host, "{host.arch: aarch64}", "{host.kernel: \"<6.18\"}");
+    host.manager.check().await;
+    assert_eq!(host.loaded(), [enforce_kill()]);
+    host.manager.read_host_with(|| {
+        Ok(Machine {
+            kernel: "6.18.2-generic".into(),
+            ..ubuntu()
+        })
+    });
+    host.manager.check().await;
+    assert_eq!(host.assignment().phase, Phase::NotApplicable);
+    assert!(host.loaded().is_empty());
+}
+
+#[tokio::test]
+async fn a_host_that_cannot_be_read_leaves_the_patch_unresolved() {
+    let mut host = Host::new(Some(true));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    write_when(&host, "{host.distro: rhel}", "{host.distro: debian}");
+    host.set("enforce", None).await;
+    assert_eq!(host.loaded(), [enforce_kill()]);
+
+    // Missing information removes nothing.
+    host.manager
+        .read_host_with(|| anyhow::bail!("read /etc/os-release: No such file or directory"));
+    host.manager.check().await;
+    let assignment = host.assignment();
+    assert_eq!(assignment.phase, Phase::Unresolved);
+    assert_eq!(
+        assignment.error.as_deref(),
+        Some("the host facts cannot be read: read /etc/os-release: No such file or directory")
+    );
+    assert_eq!(assignment.active.as_ref().unwrap().name, enforce_kill());
+    assert_eq!(host.loaded(), [enforce_kill()]);
+
+    // It recovers on the check that reads the host again.
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    host.manager.check().await;
+    assert_eq!(host.assignment().phase, Phase::Stable);
+    assert_eq!(host.assignment().error, None);
+
+    // A variant without host facts does not need the host.
+    host.manager.read_host_with(|| anyhow::bail!("no host"));
+    common::write_package(&host.vp_dir, GCONV, GCONV_MANIFEST, GCONV_FILES);
+    host.manager.check().await;
+    assert_eq!(host.state(), (Phase::Stable, Reason::Reselect, Some(("override", OVERRIDE))));
+}
+
+#[tokio::test]
+async fn a_host_fact_that_does_not_hold_is_a_no_whatever_the_worker() {
+    let mut host = Host::new(Some(true));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    host.fake().health = Some(Health::Unreachable("the daemon is down".into()));
+
+    // Neither variant is for this host: that is known without the worker.
+    write_when(&host, "{host.arch: aarch64}", "{host.distro: rhel}");
+    host.set("enforce", None).await;
+    assert_eq!(host.assignment().phase, Phase::NotApplicable);
+
+    // The second one is: now the worker is what is missing.
+    write_when(&host, "{host.arch: aarch64}", "{host.distro: debian}");
+    host.manager.check().await;
+    let assignment = host.assignment();
+    assert_eq!(assignment.phase, Phase::Unresolved);
+    assert_eq!(
+        assignment.error.as_deref(),
+        Some("the tetragon worker cannot be reached: the daemon is down")
+    );
+    assert!(host.fake().asked.is_empty());
+
+    host.fake().health = None;
+    host.manager.check().await;
+    assert_eq!(host.state(), (Phase::Stable, Reason::Install, Some(("kill", KILL))));
+}
+
+#[tokio::test]
+async fn the_worker_is_asked_only_for_its_own_facts() {
+    let mut host = Host::new(Some(false));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    write_when(
+        &host,
+        "{host.arch: x86_64, tetragon.uprobe_regs_change: true, host.distro: debian}",
+        "{host.kernel: \">=6\"}",
+    );
+    host.set("enforce", None).await;
+    // The host facts of the first variant hold and its Tetragon fact does not.
+    assert_eq!(host.state(), (Phase::Stable, Reason::Install, Some(("kill", KILL))));
+    let asked = host.fake().asked.clone();
+    assert!(!asked.is_empty());
+    assert!(
+        asked.iter().all(|facts| facts == &["tetragon.uprobe_regs_change"]),
+        "{asked:?}"
+    );
+
+    // When a host fact does not hold, the worker is not asked at all.
+    host.fake().asked.clear();
+    write_when(
+        &host,
+        "{host.arch: aarch64, tetragon.uprobe_regs_change: true}",
+        "{host.kernel: \">=6\"}",
+    );
+    host.manager.check().await;
+    assert!(host.fake().asked.is_empty(), "{:?}", host.fake().asked);
+}
+
+#[tokio::test]
+async fn get_status_returns_the_host_as_last_read() {
+    let mut host = Host::new(Some(true));
+    host.manager.read_host_with(|| Ok(ubuntu()));
+    // Not read before the first check.
+    assert!(host.manager.host().is_none());
+    assert_eq!(worker_status(&host.manager).host, None);
+
+    host.manager.check().await;
+    let status = worker_status(&host.manager).host.unwrap();
+    assert_eq!(status.kernel, "6.17.0-1033-oem");
+    assert_eq!(status.arch, "x86_64");
+    assert_eq!(status.distro, ["ubuntu", "debian"]);
+    assert_eq!(status.distro_version.as_deref(), Some("24.04"));
+    assert_eq!(status.error, None);
+
+    host.manager.read_host_with(|| anyhow::bail!("uname: Operation not permitted"));
+    host.manager.check().await;
+    let status = worker_status(&host.manager).host.unwrap();
+    assert_eq!(status.error.as_deref(), Some("uname: Operation not permitted"));
+    assert!(status.kernel.is_empty() && status.distro.is_empty());
 }

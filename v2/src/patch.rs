@@ -3,7 +3,8 @@
 //! Variant selection needs the workers, so it lives in the patch manager.
 
 use crate::policy::Mode;
-use serde::Deserialize;
+use serde::de::Error;
+use serde::{Deserialize, Deserializer};
 use std::collections::BTreeMap;
 
 /// One complete mitigation. It loads a single tracing policy.
@@ -81,8 +82,9 @@ impl WorkerKind {
 }
 
 /// The facts a variant requires, by name, with the value each must have. Every one must hold.
-/// A fact's name starts with the variant's own worker, as in `tetragon.uprobe_regs_change`,
-/// and that worker answers it.
+/// A host fact's name starts with `host.`, as in `host.kernel`, and the agent answers it
+/// (see `host`). A worker fact's name starts with the variant's own worker, as in
+/// `tetragon.uprobe_regs_change`, and that worker answers it.
 pub type When = BTreeMap<String, FactValue>;
 
 /// The value a fact must have.
@@ -92,6 +94,29 @@ pub enum FactValue {
     Bool(bool),
     Number(i64),
     Text(String),
+    /// Alternatives: the fact holds when any entry does. Never empty, and never a list of lists.
+    AnyOf(#[serde(deserialize_with = "alternatives")] Vec<FactValue>),
+}
+
+impl FactValue {
+    /// The values the fact may have: the entries of a list, or the one value.
+    pub fn alternatives(&self) -> &[FactValue] {
+        match self {
+            FactValue::AnyOf(entries) => entries,
+            one => std::slice::from_ref(one),
+        }
+    }
+}
+
+fn alternatives<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<FactValue>, D::Error> {
+    let entries = Vec::<FactValue>::deserialize(deserializer)?;
+    if entries.is_empty() {
+        return Err(D::Error::custom("an empty list of values"));
+    }
+    if entries.iter().any(|entry| matches!(entry, FactValue::AnyOf(_))) {
+        return Err(D::Error::custom("a list inside a list of values"));
+    }
+    Ok(entries)
 }
 
 /// The files of one variant, as paths inside the package.

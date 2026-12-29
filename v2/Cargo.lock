@@ -134,6 +134,7 @@ name = "darust"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "libc",
  "log",
  "prost",
  "protoc-bin-vendored-linux-x86_64",

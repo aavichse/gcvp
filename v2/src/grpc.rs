@@ -55,7 +55,7 @@ impl Query {
     }
 }
 
-/// The health of every worker, as of the patch manager's last check.
+/// The host, and the health of every worker, as of the patch manager's last check.
 pub fn status(manager: &PatchManager) -> api::GetStatusResponse {
     let unix = |time: SystemTime| unix(time).as_secs();
     let workers = manager
@@ -81,7 +81,20 @@ pub fn status(manager: &PatchManager) -> api::GetStatusResponse {
             },
         })
         .collect();
-    api::GetStatusResponse { workers }
+    let host = manager.host().map(|host| match host {
+        Ok(host) => api::HostStatus {
+            kernel: host.kernel.clone(),
+            arch: host.arch.clone(),
+            distro: host.distro.clone(),
+            distro_version: host.distro_version.clone(),
+            error: None,
+        },
+        Err(err) => api::HostStatus {
+            error: Some(err.clone()),
+            ..Default::default()
+        },
+    });
+    api::GetStatusResponse { workers, host }
 }
 
 fn unix(time: SystemTime) -> Duration {

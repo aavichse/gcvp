@@ -17,9 +17,10 @@
 //!    this check;
 //! 2. report: read the counters of the loaded instances;
 //! 3. follow up: ask the workers what is loaded, and finish or fail the switches under way;
-//! 4. reconcile: read each package again, resolve each assignment's variant and start a
-//!    switch where the wanted instance is not the active one. A variant of an unreachable
-//!    worker cannot be resolved;
+//! 4. reconcile: read the host and each package again, resolve each assignment's variant and
+//!    start a switch where the wanted instance is not the active one. The patch manager
+//!    answers a variant's host facts itself and asks the worker only for its own. A variant
+//!    of an unreachable worker cannot be resolved;
 //! 5. follow up again, so a switch that completes at once is finished in the same check;
 //! 6. retire: remove the instances that are no longer wanted.
 //!
@@ -28,8 +29,9 @@
 //! snapshot, the run and the sequence, and keeps it in the patch's report and in the ring.
 
 use crate::assignment::{Assignment, Instance, Phase, Reason};
+use crate::host::{self, Host};
 use crate::package::{self, Package};
-use crate::patch::{Variant, WorkerKind};
+use crate::patch::{Variant, When, WorkerKind};
 use crate::policy::{Mode, Policy};
 use crate::report::{PatchReport, Ring};
 use crate::worker::{
@@ -71,6 +73,10 @@ pub struct PatchManager {
     workers: Vec<Box<dyn Worker>>,
     /// What the last check learned about each worker's health.
     health: BTreeMap<WorkerKind, HealthRecord>,
+    /// Reads the host the agent runs on. Tests replace it.
+    read_host: Box<dyn Fn() -> anyhow::Result<Host> + Send>,
+    /// What the last check read about the host, or why it could not. None before the first.
+    host: Option<Result<Host, String>>,
 }
 
 /// What the patch manager last learned about a worker's health.
@@ -132,7 +138,38 @@ impl PatchManager {
             vp_dir,
             workers: Vec::new(),
             health: BTreeMap::new(),
+            read_host: Box::new(Host::read),
+            host: None,
         }
+    }
+
+    /// Read the host with `read` from now on, in place of the machine the agent runs on.
+    pub fn read_host_with(&mut self, read: impl Fn() -> anyhow::Result<Host> + Send + 'static) {
+        self.read_host = Box::new(read);
+    }
+
+    /// What the last check read about the host, or why it could not. None before the first.
+    pub fn host(&self) -> Option<&Result<Host, String>> {
+        self.host.as_ref()
+    }
+
+    /// Read the host again: a distribution can be upgraded while the agent runs. A change
+    /// is logged once, when it happens.
+    fn observe_host(&mut self) {
+        let host = (self.read_host)().map_err(|err| format!("{err:#}"));
+        if self.host.as_ref() != Some(&host) {
+            match &host {
+                Ok(host) => log::info!(
+                    "host: kernel {}, {}, distro {}, version {}",
+                    host.kernel,
+                    host.arch,
+                    host.distro.join(" "),
+                    host.distro_version.as_deref().unwrap_or("none")
+                ),
+                Err(err) => log::warn!("the host facts cannot be read: {err}"),
+            }
+        }
+        self.host = Some(host);
     }
 
     /// Make a worker available, and give it the channel it sends its incidents to.
@@ -440,14 +477,18 @@ impl PatchManager {
     /// Read each package again, resolve each assignment and start the switches that are needed.
     /// An assignment in `skip` failed in this check and is tried again on the next one.
     async fn reconcile(&mut self, skip: &BTreeSet<(String, String)>) {
+        self.observe_host();
         let Self {
             packages,
             retiring,
             vp_dir,
             workers,
             health,
+            host,
             ..
         } = self;
+        let unread = Err("they were not read yet".to_owned());
+        let host = host.as_ref().unwrap_or(&unread);
         for (id, package) in packages.iter_mut() {
             // A new package version shows up here. The assignments stay with the package.
             let unreadable = match package::load(vp_dir, id) {
@@ -467,7 +508,7 @@ impl PatchManager {
                     Some(err) => Wanted::Unresolved(format!("the package cannot be read: {err}")),
                     None => {
                         let assignment = &package.assignments[&patch];
-                        resolve(vp_dir, package, assignment, workers, health).await
+                        resolve(vp_dir, package, assignment, host, workers, health).await
                     }
                 };
                 let assignment = package
@@ -584,18 +625,43 @@ fn status<'a>(loaded: &'a Loaded, instance: &Instance) -> Option<Option<&'a Inst
 }
 
 /// Whether `variant` fits this host: its worker is available and its `when` holds.
+///
+/// The host facts are asked first, and of `host`, not of the worker. One that does not hold
+/// is a definite no, whatever the state of the worker.
 async fn fits(
     variant: &Variant,
+    host: &Result<Host, String>,
     workers: &mut [Box<dyn Worker>],
     health: &BTreeMap<WorkerKind, HealthRecord>,
 ) -> Fit {
-    let Some(worker) = workers.iter_mut().find(|w| w.kind() == variant.worker) else {
-        return match variant.worker {
-            // Reserved: there is no eBPF worker, so this is a definite no.
-            WorkerKind::Ebpf => Fit::No,
-            // Not registered is missing information, not a no.
-            kind => Fit::Unknown(format!("the {} worker is not available", kind.name())),
+    let worker = workers.iter_mut().find(|w| w.kind() == variant.worker);
+    // Reserved: there is no eBPF worker, so this is a definite no.
+    if worker.is_none() && variant.worker == WorkerKind::Ebpf {
+        return Fit::No;
+    }
+    let (host_facts, worker_facts): (When, When) = variant
+        .when
+        .iter()
+        .flatten()
+        .map(|(fact, required)| (fact.clone(), required.clone()))
+        .partition(|(fact, _)| host::is_fact(fact));
+    for (fact, required) in &host_facts {
+        let host = match host {
+            Ok(host) => host,
+            Err(err) => return Fit::Unknown(format!("the host facts cannot be read: {err}")),
         };
+        match host.holds(fact, required) {
+            Ok(true) => {}
+            Ok(false) => return Fit::No,
+            Err(err) => return Fit::Unknown(format!("variant {}: {err:#}", variant.name)),
+        }
+    }
+    let Some(worker) = worker else {
+        // Not registered is missing information, not a no.
+        return Fit::Unknown(format!(
+            "the {} worker is not available",
+            variant.worker.name()
+        ));
     };
     // A worker that cannot be reached is missing information too.
     if let Some(Health::Unreachable(reason)) = health.get(&variant.worker).map(|r| &r.health) {
@@ -604,10 +670,11 @@ async fn fits(
             variant.worker.name()
         ));
     }
-    let Some(when) = &variant.when else {
+    // The worker is asked only for its own facts.
+    if worker_facts.is_empty() {
         return Fit::Yes;
-    };
-    match worker.holds(when).await {
+    }
+    match worker.holds(&worker_facts).await {
         Ok(true) => Fit::Yes,
         Ok(false) => Fit::No,
         Err(err) => Fit::Unknown(format!("variant {}: {err:#}", variant.name)),
@@ -619,6 +686,7 @@ async fn resolve(
     vp_dir: &Path,
     package: &Package,
     assignment: &Assignment,
+    host: &Result<Host, String>,
     workers: &mut [Box<dyn Worker>],
     health: &BTreeMap<WorkerKind, HealthRecord>,
 ) -> Wanted {
@@ -638,7 +706,7 @@ async fn resolve(
                     patch.name
                 ));
             };
-            match fits(variant, workers, health).await {
+            match fits(variant, host, workers, health).await {
                 Fit::Yes => selected = Some(variant),
                 Fit::No => {}
                 Fit::Unknown(err) => return Wanted::Unresolved(err),
@@ -648,7 +716,7 @@ async fn resolve(
         // the search: a later one must not be preferred by accident.
         None => {
             for variant in &patch.variants {
-                match fits(variant, workers, health).await {
+                match fits(variant, host, workers, health).await {
                     Fit::Yes => {
                         selected = Some(variant);
                         break;

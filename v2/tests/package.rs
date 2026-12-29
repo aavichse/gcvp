@@ -209,3 +209,54 @@ fn a_fact_belongs_to_the_variants_own_worker() {
         );
     }
 }
+
+/// The gconv manifest whose first variant requires `when` in place of its Tetragon fact.
+fn with_when(when: &str) -> String {
+    GCONV_MANIFEST.replace("when: {tetragon.uprobe_regs_change: true}", &format!("when: {when}"))
+}
+
+#[test]
+fn a_variant_of_any_worker_may_require_host_facts() {
+    let vp_dir = common::temp_dir("package");
+    for when in [
+        r#"{host.kernel: ">=5.15 <6.8"}"#,
+        r#"{host.kernel: "6.8"}"#,
+        r#"{host.kernel: [">=5.15 <6.0", ">=6.8.1"]}"#,
+        "{host.arch: x86_64}",
+        "{host.arch: [x86_64, aarch64], host.distro: [rhel, fedora]}",
+        r#"{host.distro: opensuse-leap, host.distro_version: ">=15.4"}"#,
+        // Host facts stand next to the facts of the variant's own worker.
+        "{host.arch: x86_64, tetragon.uprobe_regs_change: true}",
+    ] {
+        common::write_package(&vp_dir, GCONV, &with_when(when), GCONV_FILES);
+        let package = load(&vp_dir, GCONV).unwrap_or_else(|err| panic!("{when}: {err:#}"));
+        assert!(package.patches[0].variants[0].when.is_some(), "{when}");
+    }
+}
+
+#[test]
+fn an_unknown_host_fact_or_a_malformed_value_is_refused() {
+    for (when, why) in [
+        ("{host.cpus: 4}", "host.cpus takes text"),
+        ("{host.libc: glibc}", "host.libc is not a host fact the agent knows"),
+        ("{host.: x}", "host. is not a host fact the agent knows"),
+        // A version is text: without quotes YAML reads a number.
+        ("{host.kernel: 6}", "host.kernel takes text"),
+        ("{host.arch: true}", "host.arch takes text"),
+        (r#"{host.kernel: ""}"#, "an empty version condition"),
+        (r#"{host.kernel: ">=5.x"}"#, "invalid version in \">=5.x\""),
+        (r#"{host.kernel: ">= 5.15"}"#, "invalid version in \">=\""),
+        (r#"{host.kernel: "~5.15"}"#, "invalid version in \"~5.15\""),
+        (r#"{host.kernel: "5.15-generic"}"#, "invalid version in \"5.15-generic\""),
+        (r#"{host.distro_version: [">=22.04", "jammy"]}"#, "invalid version in \"jammy\""),
+        ("{host.arch: X86_64}", "host.arch: invalid name \"X86_64\""),
+        ("{host.distro: Ubuntu}", "host.distro: invalid name \"Ubuntu\""),
+        (r#"{host.distro: "red hat"}"#, "host.distro: invalid name \"red hat\""),
+    ] {
+        let error = rejected(&with_when(when));
+        assert!(error.contains(why), "{when}: {error}");
+        assert!(error.contains("patch block-gconv-module, variant override"), "{when}: {error}");
+    }
+    // Without quotes 22.04 is a number with a fraction, which no fact takes.
+    assert!(rejected(&with_when("{host.distro_version: 22.04}")).contains("invalid manifest"));
+}

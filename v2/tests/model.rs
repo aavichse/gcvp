@@ -169,9 +169,35 @@ fn unknown_workers_and_fields_are_rejected() {
     for json in [
         r#"{"name": "v", "worker": "kprobe", "artifacts": {"enforce": "a"}}"#,
         r#"{"name": "v", "worker": "tetragon", "artifacts": {}}"#,
-        r#"{"name": "v", "worker": "tetragon", "when": {"tetragon.x": [1]}, "artifacts": {"enforce": "a"}}"#,
+        r#"{"name": "v", "worker": "tetragon", "when": {"host.arch": []}, "artifacts": {"enforce": "a"}}"#,
+        r#"{"name": "v", "worker": "tetragon", "when": {"host.arch": [["x86_64"]]}, "artifacts": {"enforce": "a"}}"#,
+        r#"{"name": "v", "worker": "tetragon", "when": {"host.arch": {"is": "x86_64"}}, "artifacts": {"enforce": "a"}}"#,
+        r#"{"name": "v", "worker": "tetragon", "when": {"host.distro_version": 22.04}, "artifacts": {"enforce": "a"}}"#,
         r#"{"name": "v", "worker": "tetragon", "mode": "monitor", "artifacts": {"enforce": "a"}}"#,
     ] {
         assert!(serde_json::from_str::<Variant>(json).is_err(), "{json}");
     }
+}
+
+#[test]
+fn a_fact_value_may_be_a_list_of_alternatives() {
+    let variant: Variant = serde_json::from_str(
+        r#"{
+            "name": "lib64",
+            "worker": "tetragon",
+            "when": { "host.arch": ["x86_64", "aarch64"], "host.kernel": ">=5.15 <6.8" },
+            "artifacts": { "enforce": "artifacts/deny.yaml" }
+        }"#,
+    )
+    .unwrap();
+    let when = variant.when.unwrap();
+    let arch = &when["host.arch"];
+    assert_eq!(
+        *arch,
+        FactValue::AnyOf(vec![FactValue::Text("x86_64".into()), FactValue::Text("aarch64".into())])
+    );
+    assert_eq!(arch.alternatives().len(), 2);
+    // One value is its own only alternative.
+    let kernel = &when["host.kernel"];
+    assert_eq!(kernel.alternatives(), [FactValue::Text(">=5.15 <6.8".into())]);
 }

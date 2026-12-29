@@ -18,6 +18,7 @@ path = "src/vpcli.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+libc = "0.2"
 log = "0.4"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }

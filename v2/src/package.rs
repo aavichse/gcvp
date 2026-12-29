@@ -10,6 +10,7 @@
 //! ```
 
 use crate::assignment::Assignment;
+use crate::host;
 use crate::patch::Patch;
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
@@ -98,9 +99,14 @@ impl Package {
                     variant.name
                 );
                 ensure!(variants.insert(&variant.name), "{label} is defined twice");
-                // A worker answers only the facts of its own namespace.
+                // The agent answers the host facts, and knows every one of them. A worker
+                // answers only the facts of its own namespace.
                 let namespace = format!("{}.", variant.worker.name());
-                for fact in variant.when.iter().flat_map(|when| when.keys()) {
+                for (fact, required) in variant.when.iter().flatten() {
+                    if host::is_fact(fact) {
+                        host::validate(fact, required).with_context(|| label.clone())?;
+                        continue;
+                    }
                     ensure!(
                         fact.len() > namespace.len() && fact.starts_with(&namespace),
                         "{label}: fact {fact} is not a {} fact",
@@ -126,7 +132,7 @@ impl Package {
 /// Read and validate the package `id` under `vp_dir`. The result has no assignments.
 ///
 /// A valid package names existing files for every variant in both modes, and each variant's
-/// facts belong to its own worker.
+/// facts are host facts the agent knows or belong to its own worker.
 pub fn load(vp_dir: &Path, id: &str) -> Result<Package> {
     // The ID comes from the policy and becomes a directory name.
     ensure!(is_cve_id(id), "invalid package ID {id:?}, expected CVE-YYYY-NNNN");

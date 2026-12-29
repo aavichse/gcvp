@@ -20,6 +20,7 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 pub mod assignment;
 pub mod grpc;
+pub mod host;
 pub mod manager;
 pub mod package;
 pub mod patch;

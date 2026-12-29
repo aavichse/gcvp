@@ -32,6 +32,27 @@ fn log_lines_reach_the_agent_logger_with_prefix_level_and_target() {
     assert_eq!(lines[0].line, "[vp] [skeleton] bridge-check warn line");
 }
 
+/// The agent's `main` is C, so SIGPIPE is at its default when the Rust side starts. Tetragon
+/// stopping, or a `vp-cli` interrupted, must not end the agent.
+#[test]
+fn a_write_to_a_peer_that_is_gone_fails_and_does_not_end_the_agent() {
+    use std::os::fd::AsRawFd;
+    let _guard = common::lifecycle_lock();
+    common::init_logging();
+    // As in the agent: the Rust test harness ignores SIGPIPE, a C `main` does not.
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+
+    assert!(vp::start());
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    // A plain `write`, as a vectored write of the gRPC transport is: it raises SIGPIPE.
+    let written = unsafe { libc::write(ours.as_raw_fd(), b"x".as_ptr().cast(), 1) };
+    let error = std::io::Error::last_os_error();
+    assert_eq!(written, -1);
+    assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    vp::stop();
+}
+
 #[test]
 fn started_thread_serves_grpc_and_stop_removes_the_socket() {
     let _guard = common::lifecycle_lock();

@@ -87,7 +87,7 @@ patches:
 ```
 
 - **Names are unique:** patches within a package, variants within a patch. A name uses lowercase letters, digits and hyphens.
-- **Valid:** every variant names an existing file for each mode, and no file path leaves the package directory.
+- **Valid:** every variant names an existing file for each mode, and no file path leaves the package directory. Every fact in a `when` is a known host fact with a well-formed value, or a fact of the variant's own worker (1.4).
 - **Order is the author's preference,** for patches and for variants.
 - **Mitigated:** a package is mitigated when at least one of its selected patches is enforcing.
 - **At run time** a package holds its patches and one assignment for each patch the policy selected (chapter 2).
@@ -108,7 +108,9 @@ One complete mitigation of the CVE.
 One implementation of a patch for a class of hosts. All variants of a patch are the same mitigation.
 
 - **`worker`:** which worker loads the variant (chapter 4). Required. `tetragon` today; `ebpf` is reserved, and other workers, such as one for the JVM, can follow.
-- **`when`:** the facts that must hold, as a map of fact names to required values. Optional. A fact's name starts with the variant's own worker, as in `tetragon.uprobe_regs_change`, and that worker answers it.
+- **`when`:** the facts that must hold, as a map of fact names to required values. Optional. Every fact must hold. A fact is one of two kinds:
+  - **A host fact.** Its name starts with `host.`, as in `host.kernel`, and the agent answers it. Any variant may use one (see Host facts, below).
+  - **A worker fact.** Its name starts with the variant's own worker, as in `tetragon.uprobe_regs_change`, and that worker answers it.
 - **`artifacts.enforce`:** the file loaded in enforce mode. Required.
 - **`artifacts.monitor`:** optional. It replaces the patch's default monitor file for this variant. A variant whose worker cannot load the default sets its own.
 - **`options`:** optional settings that only the variant's worker understands, for example attach points for eBPF. Tetragon has none.
@@ -116,6 +118,8 @@ One implementation of a patch for a class of hosts. All variants of a patch are 
 **One variant per host.** A variant must cover every target of the patch on the host: every process, library build or JVM. Differences between targets are the job of the worker and the artifact, not of variant selection.
 
 **A variant fits** when its worker is available on the host and its `when` holds. A variant whose worker does not exist, as `ebpf` today, never fits. A worker that cannot be reached is missing information, not a "no": the result is Unresolved.
+
+**Host facts are asked first.** A host fact that does not hold is a definite "no", even when the variant's worker cannot be reached: an `aarch64` variant does not fit an `x86_64` host, whatever the state of Tetragon.
 
 **Selection by the agent.** Take the first variant, in manifest order, that fits. A variant without `when` fits whenever its worker is available, so it goes last. If the agent cannot decide on a variant, it stops there and the result is Unresolved; it does not move on to a later variant.
 
@@ -130,6 +134,42 @@ The agent selects again on every policy change, on a new package version and per
 **Selection by the policy.** A variant named in the policy replaces the agent's choice. It must still fit: if it does not, the patch is not applicable. There is no fallback to another variant.
 
 **Mode is not part of selection.** Changing the mode keeps the variant and changes only the file that is loaded.
+
+**Host facts.** What the agent reads about the host it runs on. They are the same for every worker.
+
+| Fact | Read from | Value | Holds when |
+|---|---|---|---|
+| `host.kernel` | `uname`, the release | A version condition | Every bound holds |
+| `host.arch` | `uname`, the machine | A name, as the kernel writes it: `x86_64`, `aarch64` | It is equal |
+| `host.distro` | `/etc/os-release`: `ID` and `ID_LIKE` | A name, in lowercase: `debian`, `ubuntu`, `rhel` | `ID` or an entry of `ID_LIKE` is equal |
+| `host.distro_version` | `/etc/os-release`: `VERSION_ID` | A version condition | Every bound holds |
+
+```yaml
+variants:
+  - name: debian-x86
+    worker: tetragon
+    when: {host.arch: x86_64, host.distro: debian, host.kernel: ">=5.15"}
+    artifacts:
+      enforce: artifacts/deny-gconv-debian.yaml
+  - name: lib64
+    worker: tetragon
+    when:
+      host.arch: [x86_64, aarch64]
+      host.distro: [rhel, fedora]
+      host.distro_version: ">=8"
+    artifacts:
+      enforce: artifacts/deny-gconv-lib64.yaml
+```
+
+- **A list means any of.** The value of a host fact may be a list, and the fact then holds when any entry does. The facts of a `when` must still all hold.
+- **Version condition.** A quoted string of one or more bounds, separated by spaces: `">=5.15 <6.8"`. The operators are `>=`, `>`, `<=`, `<` and `=`, and a bound without an operator means `=`. Every bound must hold.
+- **Compared as numbers, as far as the bound is written.** `=6.8` holds for 6.8.0 and for 6.8.12, `<6.8` up to 6.7, and `>6.8` from 6.9. What follows the numbers, as `-1033-oem` in `6.17.0-1033-oem`, is ignored.
+- **Family.** `host.distro: debian` holds on Debian and on Ubuntu, whose `ID_LIKE` is `debian`. `host.distro: ubuntu` holds on Ubuntu and on what derives from it.
+- **No version.** A host without `VERSION_ID`, as a rolling distribution, holds no `host.distro_version` condition. That is a "no", not missing information.
+- **Unreadable is missing information.** When the agent cannot read `/etc/os-release`, or `/usr/lib/os-release` in its place, the result is Unresolved.
+- **A kernel version is the upstream number.** Distributions backport fixes and features, so `host.kernel` says less on its own than with `host.distro` beside it.
+- **Unknown names are refused.** The agent knows every host fact, so a manifest that names another one, or gives a value of the wrong shape, is invalid (1.2). Its package cannot be read and its patches are Unresolved (3.2).
+- **Read on every check,** because a distribution can be upgraded while the agent runs. What was last read is in `get-status` (4.3).
 
 ### 1.5 Instance
 
@@ -298,6 +338,7 @@ The status is the patch manager's view at the moment of the call. Right after `s
 | 3.2 Reconcile, 3.3 Follow up | Implemented in the patch manager, against a worker interface, and tested with a fake worker |
 | Chapter 4 Worker contract | Implemented |
 | Chapter 5 Tetragon worker | Implemented, and tested against a fake Tetragon daemon. Not yet run against a real Tetragon |
+| 1.4 Host facts, and the host in `get-status` (4.3) | Implemented in the patch manager, and tested with a fake worker and an injected host. Run on a real host without Tetragon; not yet run with a variant loaded into a real Tetragon |
 | 3.5 Policy status | Implemented: RPC `GetPolicyStatus`, command `vp-cli get-policy-status` |
 | 4.3 Worker health | Implemented: operation `health()`, RPC `GetStatus`, command `vp-cli get-status` |
 | Chapter 6 Reports | Implemented: RPC `GetReport`, command `vp-cli get-report`. Tested with a fake worker and a fake Tetragon daemon. Not yet run against a real Tetragon |
@@ -306,14 +347,14 @@ The status is the patch manager's view at the moment of the call. Right after `s
 
 ## 4. Worker contract
 
-A worker loads instances on the host and answers the facts that variants depend on. The patch manager talks to every worker through the same seven operations, so a new worker changes nothing in the chain, the assignment or the flow.
+A worker loads instances on the host and answers its own facts, the worker facts that variants depend on. The patch manager talks to every worker through the same seven operations, so a new worker changes nothing in the chain, the assignment or the flow.
 
 ### 4.1 Operations
 
 | Operation | Meaning |
 |---|---|
 | `kind` | The `worker` value of the variants it serves |
-| `holds(facts)` | Whether the facts hold. They are facts of its own namespace. A fact it cannot read is an error, not a "no" |
+| `holds(facts)` | Whether the facts hold. They are only the facts of its own namespace. A fact it cannot read is an error, not a "no" |
 | `load(instance)` | Load the instance (1.5) |
 | `remove(name)` | Stop the instance from being in effect and release it. An instance that is not loaded counts as removed |
 | `instances()` | Every instance it holds, by name, with its status, coverage and counters (6.3) |
@@ -321,6 +362,7 @@ A worker loads instances on the host and answers the facts that variants depend 
 | `health()` | Its health, with a reason and a line about itself (4.3) |
 
 - **The worker receives the instance, not the patch.** The patch manager resolves the variant, the mode and the file once. A worker does not see the patch's other variants, the default monitor file or `when`, so two workers cannot resolve the same patch differently.
+- **A worker never sees a host fact.** The patch manager answers the `host.` facts itself (1.4) and passes on only the worker's own, so no worker implements them and no two workers can answer them differently.
 - **The file is a path on disk,** because some workers need the file itself and not its content.
 - **`remove` takes only the name.** The worker knows what it loaded under that name, so a leftover instance can be removed even when its package can no longer be read.
 - **A worker whose health is Unreachable** is missing information: its variants are Unresolved, and nothing is loaded or removed.
@@ -356,7 +398,17 @@ With the health come a reason, for Degraded and Unreachable, and a description: 
 - **A change is logged once,** when it happens.
 - **An unreachable worker is asked again** on the next check, so it recovers without restarting the agent.
 
-**How it is read:** `get-status` returns one entry per worker.
+**How it is read:** `get-status` returns the host and one entry per worker.
+
+| Returned | Content |
+|---|---|
+| Kernel | The release, as `uname` gives it |
+| Architecture | The machine, as `uname` gives it |
+| Distro | `ID`, and the entries of `ID_LIKE` |
+| Distro version | `VERSION_ID`. Absent when the host has none |
+| Error | Why the host facts could not be read. Absent when they were |
+
+The host is what the agent last read for the host facts (1.4), so it shows why a variant was or was not selected. Then, per worker:
 
 | Returned | Content |
 |---|---|
@@ -370,7 +422,7 @@ With the health come a reason, for Degraded and Unreachable, and a description: 
 | Incidents dropped | How many of its incidents found the incident channel full (4.4) |
 
 - **`get-status` reports the last check.** It does not contact the worker, so it answers at once even when a worker hangs.
-- **It is about workers, not patches.** What each patch is running is in `get-policy-status` (3.5), and what it did is in `get-report` (6.5).
+- **It is about the host and the workers, not patches.** What each patch is running is in `get-policy-status` (3.5), and what it did is in `get-report` (6.5).
 
 ### 4.4 Incident channel
 
@@ -446,9 +498,10 @@ Nothing in the file is specific to virtual patching, so it can be tested alone w
 | `attach` | Keeps the channel. A task reads `GetEvents`, filtered to the names of the tracing policies the agent loaded, and sends each event to the channel as an incident (5.4) |
 | `health` | Connects if needed, then `GetVersion`. Healthy, described by Tetragon's version and its socket; otherwise Unreachable with the reason. Never Degraded |
 
-- **Facts:** `tetragon.uprobe_regs_change`, whether Tetragon can change registers in a uprobe.
+- **Facts:** `tetragon.uprobe_regs_change`, whether Tetragon can change registers in a uprobe. Its value is `true` or `false`, never a list. Host facts are not the worker's (4.1).
 - **Options:** none.
 - **Connection:** the socket named by `TETRAGON_SOCKET`. The worker connects when first needed and reconnects after a failure, so Tetragon may start or restart after the agent.
+- **Tetragon may stop at any moment.** A write to a Tetragon that is gone is an error on that call, and the worker is Unreachable until it answers again. The agent ignores SIGPIPE for this: its `main` is C, where such a write would otherwise end the process.
 
 ### 5.3 Status
 

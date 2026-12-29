@@ -57,6 +57,7 @@ pub fn start() -> bool {
         return false;
     }
 
+    ignore_sigpipe();
     let (stop_tx, stop_rx) = oneshot::channel();
     match thread::Builder::new()
         .name(THREAD_NAME.to_string())
@@ -71,6 +72,23 @@ pub fn start() -> bool {
             log::error!("failed to spawn thread {THREAD_NAME}: {err}");
             false
         }
+    }
+}
+
+/// Make a write to a socket whose peer is gone fail with an error, in place of ending the
+/// agent.
+///
+/// Such a write raises SIGPIPE, which ends the process unless it is ignored. The Rust runtime
+/// ignores it for a Rust `main`, but the agent's `main` is C, so it is done here. Both sockets
+/// of the VP thread need it: Tetragon can stop while the Tetragon worker writes to it, and a
+/// `vp-cli` can be interrupted while the gRPC server writes to it.
+fn ignore_sigpipe() {
+    // SAFETY: SIG_IGN installs no handler, so nothing of the agent runs in signal context.
+    if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+        log::error!(
+            "cannot ignore SIGPIPE: {}",
+            std::io::Error::last_os_error()
+        );
     }
 }
 
