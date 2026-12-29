@@ -1,0 +1,71 @@
+syntax = "proto3";
+package vp.v2;
+
+service VpControl {
+  // Liveness check. Answers once the VP thread serves gRPC.
+  rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
+  // Replace the whole policy. Success means the policy is valid and was accepted.
+  rpc SetPolicy(SetPolicyRequest) returns (SetPolicyResponse);
+  // The status of every patch in the current policy, with its assignment.
+  rpc GetPolicyStatus(GetPolicyStatusRequest) returns (GetPolicyStatusResponse);
+}
+
+message GetInfoRequest {}
+message GetInfoResponse { bool ok = 1; }
+
+message SetPolicyRequest {
+  // The content of the policy file, as JSON.
+  string policy_json = 1;
+}
+message SetPolicyResponse {}
+
+message GetPolicyStatusRequest {}
+message GetPolicyStatusResponse {
+  // The revision of the current policy. Absent until a policy is set.
+  optional uint64 revision = 1;
+  // One entry per patch in the current policy, ordered by package, then patch.
+  repeated PatchStatus patches = 2;
+  // Instances that are no longer wanted and not removed yet.
+  repeated Instance retiring = 3;
+}
+
+message PatchStatus {
+  // The package ID, for example CVE-2024-2961.
+  string package = 1;
+  string patch = 2;
+  // The version of the package as last read. Absent while the package cannot be read.
+  optional string package_version = 3;
+  Assignment assignment = 4;
+}
+
+// A patch as the policy asked for it on this host.
+message Assignment {
+  // Requested by the policy: monitor or enforce.
+  string mode = 1;
+  // The variant the policy names. Absent when the agent selects it.
+  optional string variant = 2;
+  // Switching, Stable, SwitchFailed, Unresolved or NotApplicable.
+  string phase = 3;
+  // Why the current or last switch started: Install, Promote, Rollback or Reselect.
+  string reason = 4;
+  // Why the variant could not be resolved or the candidate failed.
+  optional string error = 5;
+  // The instance in effect.
+  optional Instance active = 6;
+  // The instance replacing it, not yet enabled.
+  optional Instance candidate = 7;
+}
+
+// A patch after its variant is resolved: one loaded tracing policy.
+message Instance {
+  // Its name in the worker.
+  string name = 1;
+  // tetragon or ebpf.
+  string worker = 2;
+  string package_version = 3;
+  string variant = 4;
+  // monitor or enforce.
+  string mode = 5;
+  // The file that is loaded, as a path inside the package.
+  string artifact = 6;
+}

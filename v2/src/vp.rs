@@ -1,0 +1,146 @@
+//! Entry point for the VP code written in Rust.
+//!
+//! `start()` runs during gc-detection-agent init (from `da_rust_start`) and spawns the
+//! `vp` thread, which runs `run()` until `stop()` is called during agent cleanup (from
+//! `da_rust_stop`). `stop()` signals the thread and joins it, so the agent exits only after the
+//! thread has finished.
+
+use crate::manager::PatchManager;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use tokio::sync::oneshot::{self, Receiver, Sender};
+
+/// Interval of the periodic tick.
+pub const TICK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Name of the VP thread (visible in /proc/<pid>/task/*/comm, top -H, gdb).
+pub const THREAD_NAME: &str = "vp";
+
+/// File name of the gRPC socket inside the storage directory.
+pub const GRPC_SOCKET: &str = "vp.grpc.sock";
+
+/// Directory of the packages inside the storage directory: one subdirectory per package.
+pub const PACKAGES_DIR: &str = "vp";
+
+struct Worker {
+    stop_tx: Sender<()>,
+    handle: JoinHandle<()>,
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+fn worker() -> MutexGuard<'static, Option<Worker>> {
+    // A panic while holding the lock can't leave Option<Worker> half-updated, so recover it.
+    WORKER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Spawn the VP thread. Returns false if it could not be spawned. Calling it while the thread
+/// is already running is a no-op that returns true.
+pub fn start() -> bool {
+    let mut worker = worker();
+    if worker.is_some() {
+        log::warn!("already running");
+        return true;
+    }
+
+    let Some(storage) = crate::pkg_dir() else {
+        log::error!("agent storage directory is unavailable");
+        return false;
+    };
+    if let Err(err) = std::fs::create_dir_all(storage) {
+        log::error!("failed to create {}: {err}", storage.display());
+        return false;
+    }
+
+    let (stop_tx, stop_rx) = oneshot::channel();
+    match thread::Builder::new()
+        .name(THREAD_NAME.to_string())
+        .spawn(move || run(stop_rx, storage))
+    {
+        Ok(handle) => {
+            *worker = Some(Worker { stop_tx, handle });
+            log::info!("started thread {THREAD_NAME}");
+            true
+        }
+        Err(err) => {
+            log::error!("failed to spawn thread {THREAD_NAME}: {err}");
+            false
+        }
+    }
+}
+
+/// True while the VP thread is running (between `start()` and `stop()`).
+pub fn is_running() -> bool {
+    worker().is_some()
+}
+
+/// Signal the VP thread to exit and wait for it. Safe to call if it was never started.
+pub fn stop() {
+    // Take the worker out first so the lock isn't held while joining.
+    let Some(Worker { stop_tx, handle }) = worker().take() else {
+        return;
+    };
+    // A send error means the thread already exited; joining below still reaps it.
+    let _ = stop_tx.send(());
+    if handle.join().is_err() {
+        log::error!("thread {THREAD_NAME} panicked");
+    }
+    log::info!("stopped thread {THREAD_NAME}");
+}
+
+/// The runtime owns the gRPC server, so dropping it on exit closes the socket.
+fn run(mut stop_rx: Receiver<()>, storage: &Path) {
+    log::info!("thread running");
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            log::error!("cannot create runtime: {err}");
+            return;
+        }
+    };
+    runtime.block_on(async {
+        // No worker is registered yet: the Tetragon worker is not implemented.
+        let mut manager = PatchManager::new(storage.join(PACKAGES_DIR));
+        let mut policies = crate::policy::subscribe();
+        // A policy accepted before this thread started is still the desired state.
+        if policies.borrow().is_some() {
+            policies.mark_changed();
+        }
+        let (queries_tx, mut queries) = tokio::sync::mpsc::channel(8);
+        crate::grpc::start(storage.join(GRPC_SOCKET), queries_tx);
+        let mut ticks = tokio::time::interval(TICK_INTERVAL);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            // Shutdown can interrupt a check that waits on a worker.
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => break,
+                Ok(()) = policies.changed() => {
+                    let Some(policy) = policies.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        _ = manager.set_policy(policy) => {}
+                    }
+                }
+                _ = ticks.tick() => {
+                    log::debug!("tick");
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        _ = manager.check() => {}
+                    }
+                }
+                Some(query) = queries.recv() => query.respond(&manager),
+            }
+        }
+    });
+    log::info!("thread exiting");
+}

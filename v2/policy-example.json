@@ -1,0 +1,10 @@
+{
+  "revision": 1,
+  "packages": {
+    "CVE-2024-2961": {
+      "block-gconv-module": { 
+          "mode": "monitor"
+      }
+    }
+  }
+}
