@@ -106,6 +106,23 @@ impl TetragonClient {
         Ok(())
     }
 
+    /// The events of the tracing policies called `policy_names`, as a stream.
+    pub async fn events(
+        &mut self,
+        policy_names: Vec<String>,
+    ) -> Result<tonic::Streaming<api::GetEventsResponse>, Status> {
+        // An empty filter would let through every event of the host.
+        if policy_names.is_empty() {
+            return Err(Status::invalid_argument("no tracing policy to read the events of"));
+        }
+        let request = api::GetEventsRequest {
+            allow_list: vec![api::Filter { policy_names }],
+        };
+        // No deadline: Tetragon may answer only with the first event, so a deadline would
+        // cancel a healthy stream that is quiet.
+        Ok(self.0.get_events(request).await?.into_inner())
+    }
+
     pub async fn list_tracing_policies(&mut self) -> Result<Vec<TracingPolicyStatus>, Status> {
         let response = timeout(
             DEADLINE,

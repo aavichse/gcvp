@@ -15,25 +15,34 @@
 //!
 //! 1. health: ask every worker for its health. An unreachable worker is not called again in
 //!    this check;
-//! 2. follow up: ask the workers what is loaded, and finish or fail the switches under way;
-//! 3. reconcile: read each package again, resolve each assignment's variant and start a
+//! 2. report: read the counters of the loaded instances;
+//! 3. follow up: ask the workers what is loaded, and finish or fail the switches under way;
+//! 4. reconcile: read each package again, resolve each assignment's variant and start a
 //!    switch where the wanted instance is not the active one. A variant of an unreachable
 //!    worker cannot be resolved;
-//! 4. follow up again, so a switch that completes at once is finished in the same check;
-//! 5. retire: remove the instances that are no longer wanted.
+//! 5. follow up again, so a switch that completes at once is finished in the same check;
+//! 6. retire: remove the instances that are no longer wanted.
+//!
+//! Incidents do not wait for a check. Every worker sends them to one channel, and `file`
+//! completes each one as it arrives: it finds the patch from the instance name, adds the
+//! snapshot, the run and the sequence, and keeps it in the patch's report and in the ring.
 
 use crate::assignment::{Assignment, Instance, Phase, Reason};
 use crate::package::{self, Package};
 use crate::patch::{Variant, WorkerKind};
 use crate::policy::{Mode, Policy};
-use crate::worker::{Health, InstanceState, InstanceStatus, Worker, WorkerHealth};
+use crate::report::{PatchReport, Ring};
+use crate::worker::{
+    Health, Incident, IncidentReceiver, IncidentSender, InstanceState, InstanceStatus, Worker,
+    WorkerHealth, INCIDENT_CHANNEL,
+};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::discriminant;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, watch};
 
-#[derive(Default)]
 pub struct PatchManager {
     /// The current policy. None until one is set.
     pub policy: Option<Policy>,
@@ -42,6 +51,21 @@ pub struct PatchManager {
     /// Instances to remove from their worker: replaced, withdrawn or failed.
     /// A removal that fails is tried again on the next check.
     pub retiring: Vec<Instance>,
+    /// What the instances of each patch in the policy did, by patch ID.
+    pub reports: BTreeMap<String, PatchReport>,
+    /// The most recent incidents of all patches, in sequence order.
+    pub ring: Ring,
+    /// This run of the agent: its start time, in milliseconds since the Unix epoch. It tells
+    /// a consumer of the ring that the sequence started again.
+    pub run: u64,
+    /// The sending end of the incident channel. Each worker gets one of its own from it.
+    incident_channel: mpsc::Sender<(WorkerKind, Incident)>,
+    /// The reading end, until `take_incidents` gives it away.
+    incidents: Option<IncidentReceiver>,
+    /// The sender each worker was given, for the count of what it dropped.
+    senders: BTreeMap<WorkerKind, IncidentSender>,
+    /// The sequence of the last incident filed, for whoever waits for the next one.
+    filed: watch::Sender<u64>,
     /// `<storage>/vp`: one directory per package.
     vp_dir: PathBuf,
     workers: Vec<Box<dyn Worker>>,
@@ -82,18 +106,116 @@ enum Fit {
 /// What the workers hold, by kind. An error means the worker could not answer.
 type Loaded = Vec<(WorkerKind, Result<BTreeMap<String, InstanceState>, String>)>;
 
+impl Default for PatchManager {
+    fn default() -> Self {
+        Self::new(PathBuf::new())
+    }
+}
+
 impl PatchManager {
     pub fn new(vp_dir: PathBuf) -> Self {
+        let (incident_channel, incidents) = mpsc::channel(INCIDENT_CHANNEL);
+        let run = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since_epoch| since_epoch.as_millis() as u64);
         Self {
+            policy: None,
+            packages: BTreeMap::new(),
+            retiring: Vec::new(),
+            reports: BTreeMap::new(),
+            ring: Ring::default(),
+            run,
+            incident_channel,
+            incidents: Some(incidents),
+            senders: BTreeMap::new(),
+            filed: watch::Sender::new(0),
             vp_dir,
-            ..Self::default()
+            workers: Vec::new(),
+            health: BTreeMap::new(),
         }
     }
 
-    /// Make a worker available. It replaces a worker of the same kind.
-    pub fn register(&mut self, worker: Box<dyn Worker>) {
-        self.workers.retain(|w| w.kind() != worker.kind());
+    /// Make a worker available, and give it the channel it sends its incidents to.
+    /// It replaces a worker of the same kind.
+    pub fn register(&mut self, mut worker: Box<dyn Worker>) {
+        let kind = worker.kind();
+        let sender = IncidentSender::new(kind, self.incident_channel.clone());
+        worker.attach(sender.clone());
+        self.senders.insert(kind, sender);
+        self.workers.retain(|w| w.kind() != kind);
         self.workers.push(worker);
+    }
+
+    /// The reading end of the incident channel, for the caller that will hand each incident
+    /// to `file` as it arrives. None when it was already taken.
+    pub fn take_incidents(&mut self) -> Option<IncidentReceiver> {
+        self.incidents.take()
+    }
+
+    /// File the incidents that wait on the channel, when nobody took its reading end.
+    pub fn file_waiting(&mut self) {
+        let Some(mut incidents) = self.incidents.take() else {
+            return;
+        };
+        while let Ok((kind, incident)) = incidents.try_recv() {
+            self.file(kind, incident);
+        }
+        self.incidents = Some(incidents);
+    }
+
+    /// How many incidents of the worker of this kind found the incident channel full.
+    pub fn incidents_dropped(&self, kind: WorkerKind) -> u64 {
+        self.senders.get(&kind).map_or(0, IncidentSender::dropped)
+    }
+
+    /// The sequence of the last incident filed, to wait for the next one.
+    pub fn filed(&self) -> watch::Receiver<u64> {
+        self.filed.subscribe()
+    }
+
+    /// Complete one incident of the worker of kind `kind` and keep it: in the report of its
+    /// patch and in the ring. The patch is found from the instance name: in the instance
+    /// records, then among the instances the patch manager holds, whose record the incident
+    /// then starts. An incident of an unknown instance is dropped and gets no sequence.
+    pub fn file(&mut self, kind: WorkerKind, incident: Incident) {
+        let Self {
+            packages,
+            retiring,
+            reports,
+            ..
+        } = self;
+        let name = &incident.instance;
+        let known = reports
+            .iter()
+            .find(|(_, report)| report.knows(name))
+            .map(|(patch, _)| patch.clone());
+        let patch = known.or_else(|| {
+            let held = packages
+                .values()
+                .flat_map(|package| package.assignments.values())
+                .flat_map(|a| a.active.iter().chain(a.candidate.iter()))
+                .chain(retiring.iter())
+                .find(|held| held.name == *name && held.worker == kind)?;
+            let report = reports.entry(held.patch.clone()).or_default();
+            report.start(held, SystemTime::now());
+            Some(held.patch.clone())
+        });
+        let sequence = self.ring.latest() + 1;
+        let filed = patch.and_then(|patch| {
+            self.reports
+                .get_mut(&patch)?
+                .file(&patch, kind, self.run, sequence, incident)
+        });
+        match filed {
+            Some(filed) => {
+                self.ring.push(filed);
+                self.filed.send_replace(sequence);
+            }
+            None => log::debug!(
+                "dropped an incident of an instance the {} worker does not hold for a patch in the policy",
+                kind.name()
+            ),
+        }
     }
 
     /// Make `policy` the current policy, then reconcile.
@@ -117,16 +239,55 @@ impl PatchManager {
 
     /// One pass over every assignment. See the module documentation.
     pub async fn check(&mut self) {
+        self.file_waiting();
         let loaded = self.observe(true).await;
+        self.record(&loaded);
         let failed = self.follow_up(&loaded);
         self.reconcile(&failed).await;
         // A switch that completes at once is finished in the same check.
         let loaded = self.observe(false).await;
+        self.record(&loaded);
         self.follow_up(&loaded);
         self.retire().await;
         // A package stays only while one of its patches is assigned.
         self.packages
             .retain(|_, package| !package.assignments.is_empty());
+        // A report stays only while its patch is in the policy.
+        let packages = &self.packages;
+        self.reports.retain(|patch, _| {
+            patch.split_once('/').is_some_and(|(id, patch)| {
+                packages
+                    .get(id)
+                    .is_some_and(|package| package.assignments.contains_key(patch))
+            })
+        });
+    }
+
+    /// Read the counters of every instance the patch manager knows, given what the workers
+    /// hold. A record starts when its instance is first seen in effect, and ends when its
+    /// worker no longer holds it. A worker that could not answer changes nothing.
+    fn record(&mut self, loaded: &Loaded) {
+        let Self {
+            packages,
+            retiring,
+            reports,
+            ..
+        } = self;
+        let now = SystemTime::now();
+        let assigned = packages
+            .values()
+            .flat_map(|package| package.assignments.values())
+            .flat_map(|a| a.active.iter().chain(a.candidate.iter()));
+        for instance in assigned.chain(retiring.iter()) {
+            let Some(state) = state(loaded, instance) else {
+                continue;
+            };
+            let report = reports.entry(instance.patch.clone()).or_default();
+            match state {
+                Some(state) => report.observe(instance, state, now),
+                None => report.close(&instance.name, now),
+            }
+        }
     }
 
     /// Create, update and drop assignments so that there is exactly one per patch in `policy`.
@@ -209,6 +370,9 @@ impl PatchManager {
                 }
                 let count = instances.as_ref().ok().map(BTreeMap::len);
                 record_health(health, kind, reported, count, now);
+            } else if let (Ok(held), Some(record)) = (&instances, health.get_mut(&kind)) {
+                // The count is from the last listing of the check.
+                record.instances = Some(held.len());
             }
             loaded.push((kind, instances));
         }
@@ -342,7 +506,12 @@ impl PatchManager {
                 continue;
             };
             match worker.remove(&instance.name).await {
-                Ok(()) => log::info!("removed instance {}", instance.name),
+                Ok(()) => {
+                    log::info!("removed instance {}", instance.name);
+                    if let Some(report) = self.reports.get_mut(&instance.patch) {
+                        report.close(&instance.name, SystemTime::now());
+                    }
+                }
                 Err(err) => {
                     log::warn!("cannot remove instance {}: {err:#}", instance.name);
                     remaining.push(instance);
@@ -404,10 +573,14 @@ fn record_health(
 
 /// What a worker reports for `instance`. None: the worker is missing or could not answer.
 /// Some(None): the worker answered and does not hold it.
-fn status<'a>(loaded: &'a Loaded, instance: &Instance) -> Option<Option<&'a InstanceStatus>> {
+fn state<'a>(loaded: &'a Loaded, instance: &Instance) -> Option<Option<&'a InstanceState>> {
     let (_, instances) = loaded.iter().find(|(kind, _)| *kind == instance.worker)?;
-    let state = instances.as_ref().ok()?.get(&instance.name);
-    Some(state.map(|state| &state.status))
+    Some(instances.as_ref().ok()?.get(&instance.name))
+}
+
+/// The status a worker reports for `instance`, as `state` gives it.
+fn status<'a>(loaded: &'a Loaded, instance: &Instance) -> Option<Option<&'a InstanceStatus>> {
+    Some(state(loaded, instance)?.map(|state| &state.status))
 }
 
 /// Whether `variant` fits this host: its worker is available and its `when` holds.

@@ -7,7 +7,7 @@
 
 use crate::manager::PatchManager;
 use crate::tetragon::TetragonWorker;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -94,7 +94,7 @@ pub fn stop() {
 }
 
 /// The runtime owns the gRPC server, so dropping it on exit closes the socket.
-fn run(mut stop_rx: Receiver<()>, storage: &Path) {
+fn run(stop_rx: Receiver<()>, storage: &Path) {
     log::info!("thread running");
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -110,39 +110,51 @@ fn run(mut stop_rx: Receiver<()>, storage: &Path) {
         let mut manager = PatchManager::new(storage.join(PACKAGES_DIR));
         // The worker connects when first needed, so Tetragon may start after the agent.
         manager.register(Box::new(TetragonWorker::new(storage)));
-        let mut policies = crate::policy::subscribe();
-        // A policy accepted before this thread started is still the desired state.
-        if policies.borrow().is_some() {
-            policies.mark_changed();
-        }
-        let (queries_tx, mut queries) = tokio::sync::mpsc::channel(8);
-        crate::grpc::start(storage.join(GRPC_SOCKET), queries_tx);
-        let mut ticks = tokio::time::interval(TICK_INTERVAL);
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            // Shutdown can interrupt a check that waits on a worker.
-            tokio::select! {
-                biased;
-                _ = &mut stop_rx => break,
-                Ok(()) = policies.changed() => {
-                    let Some(policy) = policies.borrow_and_update().clone() else {
-                        continue;
-                    };
-                    tokio::select! {
-                        _ = &mut stop_rx => break,
-                        _ = manager.set_policy(policy) => {}
-                    }
-                }
-                _ = ticks.tick() => {
-                    log::debug!("tick");
-                    tokio::select! {
-                        _ = &mut stop_rx => break,
-                        _ = manager.check() => {}
-                    }
-                }
-                Some(query) = queries.recv() => query.respond(&manager),
-            }
-        }
+        serve(manager, storage.join(GRPC_SOCKET), stop_rx).await;
     });
     log::info!("thread exiting");
+}
+
+/// The loop of the VP thread: it owns `manager`, and is the only one to change it. It serves
+/// the gRPC socket at `socket` until `stop` fires. It must be called from the runtime.
+pub async fn serve(mut manager: PatchManager, socket: PathBuf, mut stop: Receiver<()>) {
+    let mut policies = crate::policy::subscribe();
+    // A policy accepted before this thread started is still the desired state.
+    if policies.borrow().is_some() {
+        policies.mark_changed();
+    }
+    // Every worker sends its incidents here, and each is filed as it arrives.
+    let Some(mut incidents) = manager.take_incidents() else {
+        log::error!("the incident channel of the patch manager was already taken");
+        return;
+    };
+    let (queries_tx, mut queries) = tokio::sync::mpsc::channel(8);
+    crate::grpc::start(socket, queries_tx, manager.filed());
+    let mut ticks = tokio::time::interval(TICK_INTERVAL);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        // Shutdown can interrupt a check that waits on a worker.
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            Ok(()) = policies.changed() => {
+                let Some(policy) = policies.borrow_and_update().clone() else {
+                    continue;
+                };
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = manager.set_policy(policy) => {}
+                }
+            }
+            _ = ticks.tick() => {
+                log::debug!("tick");
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = manager.check() => {}
+                }
+            }
+            Some(query) = queries.recv() => query.respond(&manager),
+            Some((kind, incident)) = incidents.recv() => manager.file(kind, incident),
+        }
+    }
 }

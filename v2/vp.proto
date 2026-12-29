@@ -10,6 +10,14 @@ service VpControl {
   rpc GetPolicyStatus(GetPolicyStatusRequest) returns (GetPolicyStatusResponse);
   // The health of every worker, as of the patch manager's last check.
   rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+  // What each patch's instances did: their counters and their recent incidents, as of the
+  // patch manager's last check.
+  rpc GetReport(GetReportRequest) returns (GetReportResponse);
+  // Read the incident ring: the incidents after the sequence the caller last saw.
+  rpc GetIncidents(GetIncidentsRequest) returns (GetIncidentsResponse);
+  // The same, live: first what GetIncidents would return, then every incident as it is filed.
+  // The stream ends only when the caller or the agent ends it.
+  rpc WatchIncidents(GetIncidentsRequest) returns (stream GetIncidentsResponse);
 }
 
 message GetInfoRequest {}
@@ -97,4 +105,102 @@ message WorkerStatus {
   optional string description = 6;
   // How many instances it holds for the agent. Absent while it cannot say.
   optional uint32 instances = 7;
+  // How many of its incidents found the incident channel full and were dropped.
+  uint64 incidents_dropped = 8;
+}
+
+message GetReportRequest {
+  // A patch ID, <package>/<patch>. Absent: every patch in the current policy.
+  optional string patch = 1;
+}
+message GetReportResponse {
+  // One entry per patch, ordered by package, then patch.
+  repeated PatchReport patches = 1;
+}
+
+message PatchReport {
+  // The package ID, for example CVE-2024-2961.
+  string package = 1;
+  string patch = 2;
+  // The counters of its instance records, added up per mode.
+  repeated ModeCounters totals = 3;
+  // One record per instance, oldest first.
+  repeated InstanceRecord instances = 4;
+  // The most recent incidents, newest first.
+  repeated Incident incidents = 5;
+}
+
+message ModeCounters {
+  // monitor or enforce.
+  string mode = 1;
+  map<string, uint64> counters = 2;
+}
+
+// What an instance was when a record was made. It stays after the instance is removed.
+message InstanceSnapshot {
+  // Its name in the worker.
+  string name = 1;
+  string package_version = 2;
+  string variant = 3;
+  // monitor or enforce.
+  string mode = 4;
+}
+
+message InstanceRecord {
+  InstanceSnapshot instance = 1;
+  // When the instance was loaded, in seconds since the Unix epoch.
+  uint64 since_unix = 2;
+  // When it was removed. Absent while it is loaded.
+  optional uint64 until_unix = 3;
+  // Its counters, as last read. `hits` is how many times it was hit.
+  map<string, uint64> counters = 4;
+}
+
+// One hit.
+message Incident {
+  // When the worker saw the hit, in milliseconds since the Unix epoch.
+  uint64 time_unix_ms = 1;
+  InstanceSnapshot instance = 2;
+  // What the instance did, in its worker's words: post, override or signal for Tetragon.
+  string action = 3;
+  optional ProcessInfo process = 4;
+  optional ProcessInfo parent = 5;
+  // Where it was hit, in its worker's words.
+  map<string, string> detail = 6;
+  // The agent's run: its start time, in milliseconds since the Unix epoch. It changes when
+  // the agent restarts, and the sequence then starts again.
+  uint64 run = 7;
+  // Counts from 1 within a run, in the order incidents were filed.
+  uint64 sequence = 8;
+  // The package ID and the patch: together the patch ID, <package>/<patch>.
+  string package = 9;
+  string patch = 10;
+  // The kind of the worker that raised it, for example tetragon.
+  string worker = 11;
+}
+
+message GetIncidentsRequest {
+  // The run of the last incident the caller saw. Absent on its first call. With a run that
+  // is not the agent's current one, everything in the ring is returned.
+  optional uint64 run = 1;
+  // The sequence of the last incident the caller saw. Absent: everything in the ring.
+  optional uint64 after = 2;
+  // A patch ID, <package>/<patch>, to get only that patch's incidents.
+  optional string patch = 3;
+}
+message GetIncidentsResponse {
+  // The agent's current run.
+  uint64 run = 1;
+  // The incidents after the asked sequence, oldest first. At most 500.
+  repeated Incident incidents = 2;
+  // How many incidents after the asked sequence the ring no longer holds, of any patch.
+  uint64 lost = 3;
+  // The sequence to ask after next time: everything up to it was returned or did not match.
+  uint64 next = 4;
+}
+
+message ProcessInfo {
+  optional uint32 pid = 1;
+  optional uint32 uid = 2;
+  string binary = 3;
 }

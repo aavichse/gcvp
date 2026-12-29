@@ -24,6 +24,7 @@ pub mod manager;
 pub mod package;
 pub mod patch;
 pub mod policy;
+pub mod report;
 pub mod tetragon;
 pub mod vp;
 pub mod worker;

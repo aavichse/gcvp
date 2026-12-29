@@ -1,4 +1,6 @@
-// Subset of https://github.com/cilium/tetragon/blob/v1.8.0/api/v1/tetragon/sensors.proto
+// Subset of sensors.proto, events.proto and tetragon.proto in
+// https://github.com/cilium/tetragon/blob/v1.8.0/api/v1/tetragon/
+// Fields that are left out are skipped on the wire.
 // SPDX-License-Identifier: Apache-2.0
 syntax = "proto3";
 package tetragon;
@@ -9,6 +11,7 @@ service FineGuidanceSensors {
   rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
   rpc GetInfo(GetInfoRequest) returns (GetInfoResponse);
   rpc ListTracingPolicies(ListTracingPoliciesRequest) returns (ListTracingPoliciesResponse);
+  rpc GetEvents(GetEventsRequest) returns (stream GetEventsResponse);
 }
 
 message AddTracingPolicyRequest {
@@ -70,5 +73,96 @@ message TracingPolicyStatus {
   TracingPolicyState state = 9;
   uint64 kernel_memory_bytes = 10;
   TracingPolicyMode mode = 11;
+  // What the tracing policy did since it was loaded, counted in the kernel.
+  optional TracingPolicyStats stats = 12;
   string domain = 13;
+}
+message TracingPolicyStats {
+  TracingPolicyActionCounters action_counters = 1;
+}
+message TracingPolicyActionCounters {
+  // Events posted. Counted after rate limiting, and only when the event was written.
+  uint64 post = 1;
+  // Signals sent, kill included.
+  uint64 signal = 2;
+  // Return values overridden.
+  uint64 override = 4;
+}
+
+message GetEventsRequest {
+  repeated Filter allow_list = 1;
+}
+message Filter {
+  // Exact names of tracing policies.
+  repeated string policy_names = 10;
+}
+message GetEventsResponse {
+  oneof event {
+    ProcessKprobe process_kprobe = 9;
+    ProcessTracepoint process_tracepoint = 10;
+    ProcessUprobe process_uprobe = 12;
+    ProcessLsm process_lsm = 28;
+    ProcessUsdt process_usdt = 29;
+  }
+  // Wire-compatible with google.protobuf.Timestamp.
+  EventTime time = 1001;
+}
+message EventTime {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+// Wire-compatible with google.protobuf.UInt32Value.
+message UInt32Value { uint32 value = 1; }
+message Process {
+  string exec_id = 1;
+  UInt32Value pid = 2;
+  UInt32Value uid = 3;
+  string binary = 5;
+}
+enum KprobeAction {
+  KPROBE_ACTION_UNKNOWN = 0;
+  KPROBE_ACTION_POST = 1;
+  KPROBE_ACTION_SIGKILL = 3;
+  KPROBE_ACTION_OVERRIDE = 5;
+  KPROBE_ACTION_SIGNAL = 10;
+}
+message ProcessKprobe {
+  Process process = 1;
+  Process parent = 2;
+  string function_name = 3;
+  KprobeAction action = 6;
+  string policy_name = 8;
+  KprobeAction return_action = 9;
+}
+message ProcessTracepoint {
+  Process process = 1;
+  Process parent = 2;
+  string subsys = 4;
+  string event = 5;
+  string policy_name = 7;
+  KprobeAction action = 8;
+}
+message ProcessUprobe {
+  Process process = 1;
+  Process parent = 2;
+  string path = 3;
+  string symbol = 4;
+  string policy_name = 5;
+  KprobeAction action = 12;
+}
+message ProcessLsm {
+  Process process = 1;
+  Process parent = 2;
+  string function_name = 3;
+  string policy_name = 5;
+  KprobeAction action = 8;
+}
+message ProcessUsdt {
+  Process process = 1;
+  Process parent = 2;
+  string path = 3;
+  string provider = 4;
+  string name = 5;
+  string policy_name = 6;
+  KprobeAction action = 11;
 }

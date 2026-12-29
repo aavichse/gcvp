@@ -7,17 +7,25 @@
 //! | `load`      | reads the file, sets the name, then `AddTracingPolicy`           |
 //! | `remove`    | `DeleteTracingPolicy`                                            |
 //! | `instances` | `ListTracingPolicies`, limited to the policies the agent loaded  |
+//! | `attach`    | keeps the channel; a task sends it the events of `GetEvents`     |
 //! | `health`    | connects if needed, then `GetVersion`                            |
+//!
+//! The counters of an instance are the ones Tetragon keeps in the kernel for its tracing
+//! policy. They come with `ListTracingPolicies`.
 
 mod client;
+mod events;
 
 pub use client::{api, TetragonClient};
 
 use crate::assignment::Instance;
 use crate::patch::{FactValue, When, WorkerKind};
-use crate::worker::{Health, InstanceState, InstanceStatus, Worker, WorkerHealth};
+use crate::worker::{
+    Counters, Health, IncidentSender, InstanceState, InstanceStatus, Worker, WorkerHealth, HITS,
+};
 use anyhow::{bail, ensure, Context, Result};
 use api::{TracingPolicyState, TracingPolicyStatus};
+use events::Events;
 use serde_yaml_ng::Value;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -37,6 +45,11 @@ pub struct TetragonWorker {
     host_root: PathBuf,
     /// None until first needed, and again after any failed call.
     client: Option<TetragonClient>,
+    /// Where its incidents go. None until the worker is registered.
+    incidents: Option<IncidentSender>,
+    /// Reads the events of the tracing policies the agent loaded and sends them to
+    /// `incidents`. None until Tetragon first says what it holds.
+    events: Option<Events>,
 }
 
 impl TetragonWorker {
@@ -66,6 +79,8 @@ impl TetragonWorker {
             socket: std::path::absolute(&socket).unwrap_or(socket),
             host_root,
             client: None,
+            incidents: None,
+            events: None,
         }
     }
 
@@ -183,6 +198,25 @@ fn status(policy: &TracingPolicyStatus) -> InstanceStatus {
     }
 }
 
+/// What Tetragon counted for the tracing policy. Empty when Tetragon gives no counts.
+///
+/// `hits` is the number of events posted: Tetragon counts an event after rate limiting and
+/// only when it was written, so it is a lower bound. `override` and `signal` are exact.
+fn counters(policy: &TracingPolicyStatus) -> Counters {
+    let Some(counted) = policy.stats.as_ref().and_then(|stats| stats.action_counters.as_ref())
+    else {
+        return Counters::new();
+    };
+    [
+        (HITS, counted.post),
+        ("override", counted.r#override),
+        ("signal", counted.signal),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
+
 #[tonic::async_trait]
 impl Worker for TetragonWorker {
     fn kind(&self) -> WorkerKind {
@@ -254,25 +288,44 @@ impl Worker for TetragonWorker {
                     status: InstanceStatus::Enabled,
                     attached: 1,
                     targets: 1,
+                    counters: counters(&policy),
                 },
                 // A tracing policy is host-wide: one target, and it is not attached yet.
                 status => InstanceState {
                     status,
                     attached: 0,
                     targets: 1,
+                    counters: counters(&policy),
                 },
             };
             let ambiguous = InstanceState {
                 status: InstanceStatus::Error(format!("more than one policy is named {}", policy.name)),
                 attached: 0,
                 targets: 1,
+                counters: Counters::new(),
             };
             instances
                 .entry(policy.name)
                 .and_modify(|entry| *entry = ambiguous)
                 .or_insert(state);
         }
+        // The events to read are those of the tracing policies Tetragon holds for the agent.
+        // Without a channel to send them to, none are read.
+        if let Some(incidents) = &self.incidents {
+            let (socket, host_root) = (&self.socket, &self.host_root);
+            self.events
+                .get_or_insert_with(|| {
+                    Events::start(socket.clone(), host_root.clone(), incidents.clone())
+                })
+                .watch(instances.keys().cloned().collect());
+        }
         Ok(instances)
+    }
+
+    fn attach(&mut self, incidents: IncidentSender) {
+        // A task that reads for an earlier channel stops here.
+        self.events = None;
+        self.incidents = Some(incidents);
     }
 
     /// Healthy when Tetragon answers `GetVersion`; otherwise unreachable. Never degraded.

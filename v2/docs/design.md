@@ -101,7 +101,7 @@ One complete mitigation of the CVE.
 - **One artifact.** Everything the mitigation needs is in the single artifact it loads, and it is loaded as a whole.
 - **Several per CVE.** The policy may select more than one, each with its own mode.
 - **Default monitor.** `artifacts.monitor` on the patch is the monitor file of every variant, so it is written once.
-- **ID.** `<package>/<patch>`, for example `CVE-2024-2961/block-gconv-module`. It never changes with the version, variant or mode. Status and incidents are reported per patch ID.
+- **ID.** `<package>/<patch>`, for example `CVE-2024-2961/block-gconv-module`. It never changes with the version, variant or mode. Status, counters and incidents are reported per patch ID (chapter 6).
 
 ### 1.4 Variant
 
@@ -150,7 +150,7 @@ A patch after its variant is resolved: one variant, one mode, one artifact. It i
 - **Name.** The agent derives it from the patch ID, the package version, the mode, the content of the file and the options. The manifest names everything an instance depends on, so the name changes when one of them changes, and with nothing else.
 - **Switch.** A change of mode, package version, file or options means a new instance. The old one is removed only after the new one is in effect (chapter 2).
 - **Removal.** When a patch leaves the policy, its instance is removed.
-- **Incidents.** An event raised by the instance belongs to its patch.
+- **Incidents and counters.** An event raised by the instance belongs to its patch, and so do the instance's counters (chapter 6).
 
 ## 2. Assignment
 
@@ -265,6 +265,7 @@ On every periodic check:
 - **Candidate in effect:** it becomes active, the old instance is removed, and the assignment is Stable.
 - **Candidate rejected:** the assignment is SwitchFailed, the active instance stays, and the load is retried on the next check.
 - **Active instance gone or broken:** it is installed again.
+- **Counters are read** from each reachable worker (6.3). Incidents do not wait for the check: they arrive on the incident channel (4.4).
 - **Every assignment is evaluated again,** because host facts and package versions can change.
 - **A removal that fails** is tried again on every check until it succeeds.
 
@@ -298,11 +299,14 @@ The status is the patch manager's view at the moment of the call. Right after `s
 | Chapter 4 Worker contract | Implemented |
 | Chapter 5 Tetragon worker | Implemented, and tested against a fake Tetragon daemon. Not yet run against a real Tetragon |
 | 3.5 Policy status | Implemented: RPC `GetPolicyStatus`, command `vp-cli get-policy-status` |
-| 4.3 Worker health | Not implemented. In the code a worker is reachable when it answered `instances()` on the last check; there is no `health()` operation, no Degraded, no "since" time and no `get-status` command |
+| 4.3 Worker health | Implemented: operation `health()`, RPC `GetStatus`, command `vp-cli get-status` |
+| Chapter 6 Reports | Implemented: RPC `GetReport`, command `vp-cli get-report`. Tested with a fake worker and a fake Tetragon daemon. Not yet run against a real Tetragon |
+| 4.4 Incident channel | Implemented: operation `attach`, and the VP thread files each incident as it arrives |
+| 6.6 Incident ring, 6.7 Live stream | Implemented: RPCs `GetIncidents` and `WatchIncidents`, command `vp-cli get-incidents`, with `--follow` for the stream. Tested over the gRPC socket with a fake worker |
 
 ## 4. Worker contract
 
-A worker loads instances on the host and answers the facts that variants depend on. The patch manager talks to every worker through the same six operations, so a new worker changes nothing in the chain, the assignment or the flow.
+A worker loads instances on the host and answers the facts that variants depend on. The patch manager talks to every worker through the same seven operations, so a new worker changes nothing in the chain, the assignment or the flow.
 
 ### 4.1 Operations
 
@@ -312,7 +316,8 @@ A worker loads instances on the host and answers the facts that variants depend 
 | `holds(facts)` | Whether the facts hold. They are facts of its own namespace. A fact it cannot read is an error, not a "no" |
 | `load(instance)` | Load the instance (1.5) |
 | `remove(name)` | Stop the instance from being in effect and release it. An instance that is not loaded counts as removed |
-| `instances()` | Every instance it holds, by name, with its status and coverage |
+| `instances()` | Every instance it holds, by name, with its status, coverage and counters (6.3) |
+| `attach(channel)` | Take the channel it sends its incidents to (4.4). Called once, when the worker is registered |
 | `health()` | Its health, with a reason and a line about itself (4.3) |
 
 - **The worker receives the instance, not the patch.** The patch manager resolves the variant, the mode and the file once. A worker does not see the patch's other variants, the default monitor file or `when`, so two workers cannot resolve the same patch differently.
@@ -362,9 +367,38 @@ With the health come a reason, for Degraded and Unreachable, and a description: 
 | Checked | When it was last asked |
 | Description | What the worker says about itself |
 | Instances | How many instances it holds for the agent |
+| Incidents dropped | How many of its incidents found the incident channel full (4.4) |
 
 - **`get-status` reports the last check.** It does not contact the worker, so it answers at once even when a worker hangs.
-- **It is about workers, not patches.** What each patch is doing is in `get-policy-status` (3.5).
+- **It is about workers, not patches.** What each patch is running is in `get-policy-status` (3.5), and what it did is in `get-report` (6.5).
+
+### 4.4 Incident channel
+
+Every worker sends its incidents to one channel, and the patch manager is its only reader.
+
+```text
+Tetragon worker ── GetEvents stream ──┐
+eBPF worker ────── ring buffer ───────┼─▶ incident channel ─▶ patch manager
+JVM worker ─────── its own socket ────┘
+```
+
+What a worker sends for one hit:
+
+| Field | Content |
+|---|---|
+| Instance | The name of the instance that raised it. The only key |
+| Time | When the worker saw the hit |
+| Action | What the instance did, in the worker's words |
+| Process, parent | PID, UID and binary |
+| Detail | Where it was hit, as names and values in the worker's words |
+
+- **One channel for all workers.** It is a queue inside the agent. The patch manager owns it and gives each worker a sender with `attach`.
+- **A worker only translates.** How it gets its own events is its business: a stream, a ring buffer, a socket. What it sends is the same for every worker.
+- **A worker pushes.** It sends each incident as soon as it has it. The patch manager never asks for incidents.
+- **No patch ID.** A worker does not send the patch, the package version, the variant or the mode. The patch manager adds them (6.4), so the incidents of every worker are completed in one place and a worker keeps no table of its own.
+- **The worker's kind is added by the sender,** which knows the worker it was given to.
+- **Sending never waits.** The channel holds 1,024 incidents. When it is full, the incident is dropped and counted for that worker, so a flood can stall neither a worker nor the patch manager.
+- **An unreachable worker** sends nothing, and nothing is asked of it.
 
 ## 5. Tetragon worker
 
@@ -408,7 +442,8 @@ Nothing in the file is specific to virtual patching, so it can be tested alone w
 | `holds` | `GetInfo`: reads the capability the fact names |
 | `load` | Reads the instance's file, sets the name, then `AddTracingPolicy`. The options are empty |
 | `remove` | `DeleteTracingPolicy` |
-| `instances` | `ListTracingPolicies`, limited to the tracing policies the agent loaded |
+| `instances` | `ListTracingPolicies`, limited to the tracing policies the agent loaded. The counters come from the same answer (5.4) |
+| `attach` | Keeps the channel. A task reads `GetEvents`, filtered to the names of the tracing policies the agent loaded, and sends each event to the channel as an incident (5.4) |
 | `health` | Connects if needed, then `GetVersion`. Healthy, described by Tetragon's version and its socket; otherwise Unreachable with the reason. Never Degraded |
 
 - **Facts:** `tetragon.uprobe_regs_change`, whether Tetragon can change registers in a uprobe.
@@ -426,10 +461,232 @@ Nothing in the file is specific to virtual patching, so it can be tested alone w
 - **Never Armed, coverage 1 of 1:** a tracing policy is host-wide.
 - **Anything short of fully enabled is an Error,** because a patch must be a complete mitigation.
 
-## 6. Open questions
+### 5.4 Counters and incidents
+
+Tetragon counts in the kernel what each tracing policy did and returns the counts with `ListTracingPolicies`.
+
+| Counter | Tetragon counts | Exact |
+|---|---|---|
+| `hits` | `post`: events the tracing policy posted | No: a lower bound |
+| `override` | `override`: calls it failed | Yes |
+| `signal` | `signal`: signals it sent, kill included | Yes |
+
+- **`hits` is a lower bound.** Tetragon counts an event after rate limiting, and only when the event was written. A tracing policy that sets `rateLimit` or `NoPost`, or an event lost under load, lowers it.
+- **Incidents** are the events of `GetEvents`. Each event carries the tracing policy's name, which is the instance name.
+- **Action of an incident:** `post`, `override` or `signal`, as Tetragon reports it on the event.
+- **Detail of an incident:** the function for a kprobe or an LSM hook; the library and the symbol for a uprobe; the subsystem and the event for a tracepoint; the library, the provider and the probe for a USDT probe. A library is reported with its host path, without `TETRAGON_HOST_ROOT`.
+- **One event stream,** for exactly the tracing policies the agent loaded. Without one, there is no stream.
+- **The stream is opened again** when the set of tracing policies changes, and 2 seconds after it breaks. Incidents raised in between are lost; the counters are not.
+- **Each event is sent to the incident channel** as soon as it is translated (4.4). The worker keeps none.
+- **A Tetragon that returns no counts** gives an instance no counters.
+
+## 6. Reports
+
+What each instance did: its **counters** and its **incidents**. `get-policy-status` reports what is loaded (3.5); this chapter reports what happened.
+
+| | Incident | Counter |
+|---|---|---|
+| What it is | The record of one hit, with its detail | How many hits there were |
+| Answers | Who did it, and when | How often |
+| Size | Bounded: the most recent are kept | Fixed |
+
+The agent counts every hit and keeps only the most recent incidents, so a patch on a busy path cannot fill the agent.
+
+```text
+worker ──▶ incident channel ──▶ patch manager ──┬──▶ last 100 of each patch ◀── get-report
+           (4.4)                completes it    └──▶ incident ring (6.6)    ◀── get-incidents,
+                                (6.4)                                            also live (6.7)
+```
+
+### 6.1 Key and snapshot
+
+- **The instance name is the key.** A worker reports counters and incidents by instance name (1.5). The patch manager looks the name up to find the patch.
+- **Everything is reported per patch ID.** The instance name changes with the mode, the package version and the file; the patch ID does not (1.3).
+- **Every record carries a snapshot of its instance:** the name, package version, variant and mode, copied when the record is made. A record stays complete after its instance is removed.
+- **The mode comes from the snapshot,** not from the event. An incident is a monitor incident because a monitor instance raised it.
+
+### 6.2 Instance record
+
+The patch manager keeps one record per instance.
+
+| Field | Content |
+|---|---|
+| Instance | The snapshot |
+| `since` | When the instance was loaded |
+| `until` | When it was removed. Absent while it is loaded |
+| Counters | Its counters, as last read |
+
+- **A record starts when its instance is first seen in effect,** or with its first incident if that comes sooner (6.4). An instance that never took effect, such as a rejected candidate, has no record.
+- **A record ends when its worker no longer holds the instance.** An instance that is loaded again, under the same name, starts a new record and counts from zero.
+- **A record is kept after its instance is removed,** so a patch still shows its monitor counts after a promote.
+- **Kept while the patch is in the policy,** for its last 8 instances.
+- **In memory only.** After an agent restart the records start again, and `since` shows it.
+
+### 6.3 Counters
+
+A map of named counters per instance.
+
+| Counter | Meaning | Counted by |
+|---|---|---|
+| `hits` | How many times the instance was hit | The worker. Every worker reports it |
+| Any other name | What the instance did on a hit, for example `override` and `signal` for Tetragon (5.4) | The worker |
+| `binaries` | Distinct binaries in the instance's incidents, up to 1,000 | The patch manager |
+
+- **Read on every check,** with the instance's status.
+- **A counter starts at zero with its instance.** A promote is a new instance, so monitor and enforce counts are never mixed.
+- **A counter can be a lower bound.** Each worker's chapter says which of its counters are exact (5.4). `binaries` is always a lower bound, because it is counted from incidents.
+- **The patch's counters are a roll-up** of its instance records, per mode: each counter is added up, and `binaries` counts the distinct binaries of the mode.
+
+### 6.4 Incidents
+
+The patch manager takes each incident from the incident channel (4.4) and completes it.
+
+| Field | Content | From |
+|---|---|---|
+| Run | The agent's run: its start time. It changes when the agent restarts | The patch manager |
+| Sequence | Counts from 1 within a run, in the order incidents were filed | The patch manager |
+| Patch | The patch ID | The patch manager |
+| Instance | The snapshot | The patch manager |
+| Worker | The kind of the worker that raised it, so that the action and the detail can be read | The channel |
+| Time | When the worker saw the hit | The worker |
+| Action | What the instance did, in the worker's words (5.4) | The worker |
+| Process, parent | PID, UID and binary | The worker |
+| Detail | Where it was hit, in the worker's words (5.4) | The worker |
+
+```json
+{
+  "run": 1798538400000,
+  "sequence": 42,
+  "patch": "CVE-2024-2961/block-gconv-module",
+  "instance": {
+    "name": "vp-cve-2024-2961-block-gconv-module-9d04e1a6c5f8",
+    "package_version": "2.0.0",
+    "variant": "override",
+    "mode": "enforce"
+  },
+  "worker": "tetragon",
+  "time": "2026-12-29T10:07:40Z",
+  "action": "override",
+  "process": { "pid": 4377, "uid": 1000, "binary": "/usr/bin/iconv" },
+  "parent": { "pid": 4301, "uid": 1000, "binary": "/bin/bash" },
+  "detail": { "library": "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so", "symbol": "gconv" }
+}
+```
+
+- **Filed as it arrives,** not on the periodic check.
+- **The patch is found from the instance name:** first in the instance records (6.2), then among the instances the patch manager holds: active, candidate and awaiting removal. An incident of an instance that has no record yet starts its record.
+- **An unknown name is dropped,** and gets no sequence number. That is an instance of a patch that already left the policy.
+- **A late incident,** from an instance that was already removed, still finds its record.
+- **During a switch both instances report.** One hit can give two incidents, each under its own instance. Nothing is deduplicated.
+- **Kept twice,** each time complete, so reading it later never depends on its instance:
+  - the most recent 100 of each patch, for `get-report` (6.5). They are dropped when the patch leaves the policy;
+  - the incident ring, for a consumer that wants every incident (6.6), also live (6.7).
+
+### 6.5 Report
+
+`get-report` returns one entry per patch in the current policy. `get-report <patch>` returns one patch, by its patch ID, and fails for a patch that is not in the policy.
+
+| Returned | Content |
+|---|---|
+| Per patch | Package, patch, and its counters per mode |
+| Its instance records | Snapshot, `since`, `until`, counters (6.2) |
+| Its incidents | The most recent, newest first (6.4) |
+
+```text
+CVE-2024-2961/block-gconv-module
+  monitor: hits 214, binaries 2
+  enforce: hits 3, binaries 1, override 3
+  instances:
+    vp-cve-2024-2961-block-gconv-module-3fa91c0e7b42
+      monitor, variant override, package version 2.0.0
+      2026-12-29 10:00:00Z to 2026-12-29 10:05:00Z
+      hits 214, binaries 2
+    vp-cve-2024-2961-block-gconv-module-9d04e1a6c5f8
+      enforce, variant override, package version 2.0.0
+      2026-12-29 10:05:00Z to now
+      hits 3, binaries 1, override 3
+  incidents, newest first:
+    2026-12-29 10:07:40.025Z  enforce  override  /usr/bin/iconv (pid 4377, uid 1000)
+      library /usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so, symbol gconv
+      parent /bin/bash (pid 4301, uid 1000)
+```
+
+`vp-cli` shows `hits` always, and the other counters when they are not zero. Times are in UTC.
+
+- **`get-report` does not contact a worker.** The counters are those of the last check; the incidents are those filed so far.
+- **Its incidents are the last 100 of each patch,** so a quiet patch keeps its incidents whatever the other patches do. A consumer that wants every incident reads the ring (6.6).
+
+### 6.6 Incident ring
+
+The last 4,096 incidents of all patches, in sequence order. A consumer reads it at its own pace with `get-incidents`, RPC `GetIncidents`, over the agent's local socket.
+
+| Asked | Content |
+|---|---|
+| Run | The run of the last incident the consumer saw. Absent on its first call |
+| After | The sequence of the last incident it saw. Absent on its first call |
+| Patch | Optional: a patch ID, to get only that patch's incidents |
+
+| Returned | Content |
+|---|---|
+| Run | The agent's current run |
+| Incidents | Those after the asked sequence, oldest first, at most 500 |
+| Lost | How many incidents after the asked sequence are no longer in the ring |
+| Next | The sequence to ask after next time: everything up to it was returned or did not match |
+
+The consumer keeps the run and "next" of its last answer, and asks again from there.
+
+| The consumer asks | It receives |
+|---|---|
+| With no run and no sequence | Everything in the ring |
+| From sequence N of the current run | The incidents after N |
+| From sequence N, which the ring no longer holds | What the ring holds, and how many were lost in between |
+| From another run, or from a sequence the agent never gave | Everything in the ring. The agent restarted: what the earlier run still held is gone |
+
+- **A consumer never slows the agent.** The agent keeps no state per consumer and waits for none. A slow consumer only loses the incidents the ring let go, and is told how many.
+- **A sequence with no run** is taken as one of the current run.
+- **With a patch,** only that patch's incidents are returned. "Lost" still counts the incidents of every patch.
+- **The ring outlives the policy.** An incident stays until newer ones replace it, also after its patch left the policy.
+- **A busy patch can fill the ring.** The counters still count every hit, and `get-report` still shows the last 100 of every patch.
+- **In memory only.** After an agent restart the ring is empty, the run is new and the sequence starts at 1.
+
+### 6.7 Live stream
+
+`get-incidents --follow`, RPC `WatchIncidents`: the ring, read live. The consumer asks once, as in 6.6, and the answers keep coming on one stream.
+
+```text
+consumer ── WatchIncidents: run, after, patch ──▶ agent
+         ◀── what the ring holds after "after"
+         ◀── each new incident, as it is filed
+         ◀── ...
+```
+
+- **First what is kept, then live.** The stream starts with what `GetIncidents` would return for the same question, then sends each new incident as the patch manager files it.
+- **Every message is an answer of 6.6:** run, incidents, lost and next. A consumer handles the stream and the plain call the same way.
+- **In sequence order, with no gaps,** unless a message says how many were lost.
+- **To resume,** the consumer opens a new stream from the run and "next" of the last message it received.
+- **The consumer sets the pace.** The agent keeps only the consumer's place in the ring, and reads the ring again when the consumer has taken the previous message. A consumer that falls behind the ring gets "lost" in its next message; it delays neither the agent nor another consumer.
+- **It ends** when the consumer closes it or the agent stops.
+
+`vp-cli get-incidents [<patch>] [--after N] [--follow]` shows each incident under its sequence and patch ID:
+
+```text
+#42  2026-12-29 10:07:40.025Z  CVE-2024-2961/block-gconv-module  enforce  override  /usr/bin/iconv (pid 4377, uid 1000)
+       library /usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so, symbol gconv
+       parent /bin/bash (pid 4301, uid 1000)
+```
+
+## 7. Open questions
 
 | Question | Assumed in this document |
 |---|---|
+| Are counters and incidents kept across an agent restart? | No: they are in memory and start again. The run tells a consumer that it happened |
+| Are reports pushed outside the agent? | No: a consumer on the host asks, with `get-report`, `get-incidents` or its live stream |
+| Can one worker's flood crowd the others out of the incident channel? | Yes: one bounded channel. The drops are counted per worker |
+| Does a worker send the patch ID with an incident? | No: only the instance name. The patch manager adds the rest |
+| Is the action a common vocabulary across workers? | No: the worker's words, with the worker's kind on each incident |
+| Does `binaries` count binaries or processes? | Binaries |
+| Can a package author define a counter? | Not yet. Tetragon also counts per selector that has a `label`, which could name one |
+| Is one hit during a switch reported twice? | Yes, once per instance |
 | Can the variant also be selected locally on the host? | No |
 | Are monitor and enforce two files of one variant, or two variants? | Two files of one variant |
 | May a patch have two instances during a switch? | Yes, until the new one is in effect |

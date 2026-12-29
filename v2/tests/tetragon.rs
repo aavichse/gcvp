@@ -12,14 +12,17 @@ use darust::tetragon::api::fine_guidance_sensors_server::{
 };
 use darust::tetragon::api::*;
 use darust::tetragon::{TetragonWorker, FACT_UPROBE_REGS_CHANGE};
-use darust::worker::{InstanceStatus, Worker};
+use darust::worker::{
+    Counters, Incident, IncidentReceiver, IncidentSender, InstanceStatus, ProcessInfo, Worker,
+};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::net::UnixListener;
-use tokio::sync::oneshot;
-use tokio_stream::wrappers::UnixListenerStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::{Request, Response, Status};
 
 /// What the fake daemon holds and how it is told to behave.
@@ -38,6 +41,27 @@ struct Daemon {
     delete_fails: bool,
     /// One per connection: the worker asks for the version when it connects.
     connections: usize,
+    /// The names every event stream was opened for, in order.
+    subscriptions: Vec<Vec<String>>,
+    /// The open event streams, each with the names it is filtered to.
+    streams: Vec<(Vec<String>, EventStream)>,
+}
+
+/// Where the fake daemon writes the events of one stream.
+type EventStream = mpsc::Sender<Result<GetEventsResponse, Status>>;
+
+impl Daemon {
+    /// Send an event to the streams that are open for the tracing policy called `name`.
+    fn emit(&mut self, name: &str, event: get_events_response::Event, seconds: i64) {
+        let response = GetEventsResponse {
+            event: Some(event),
+            time: Some(EventTime { seconds, nanos: 500_000_000 }),
+        };
+        // A stream whose reader is gone is closed.
+        self.streams.retain(|(names, stream)| {
+            !names.iter().any(|n| n == name) || stream.try_send(Ok(response.clone())).is_ok()
+        });
+    }
 }
 
 struct Fake(Arc<Mutex<Daemon>>);
@@ -125,6 +149,25 @@ impl FineGuidanceSensors for Fake {
             policies: self.0.lock().unwrap().policies.clone(),
         }))
     }
+
+    type GetEventsStream = ReceiverStream<Result<GetEventsResponse, Status>>;
+
+    async fn get_events(
+        &self,
+        request: Request<GetEventsRequest>,
+    ) -> Result<Response<Self::GetEventsStream>, Status> {
+        let names: Vec<String> = request
+            .into_inner()
+            .allow_list
+            .into_iter()
+            .flat_map(|filter| filter.policy_names)
+            .collect();
+        let (stream, events) = mpsc::channel(64);
+        let mut daemon = self.0.lock().unwrap();
+        daemon.subscriptions.push(names.clone());
+        daemon.streams.push((names, stream));
+        Ok(Response::new(ReceiverStream::new(events)))
+    }
 }
 
 /// A running fake daemon. Its state outlives it, so a restart keeps the policies.
@@ -132,6 +175,7 @@ struct Server {
     stop: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
     socket: PathBuf,
+    daemon: Arc<Mutex<Daemon>>,
 }
 
 fn start(socket: &Path, daemon: &Arc<Mutex<Daemon>>) -> Server {
@@ -151,12 +195,15 @@ fn start(socket: &Path, daemon: &Arc<Mutex<Daemon>>) -> Server {
         stop,
         task,
         socket: socket.to_owned(),
+        daemon: daemon.clone(),
     }
 }
 
 impl Server {
     /// Close every connection and remove the socket, as when Tetragon stops.
     async fn stop(self) {
+        // The event streams end with the daemon.
+        self.daemon.lock().unwrap().streams.clear();
         let _ = self.stop.send(());
         tokio::time::timeout(Duration::from_secs(5), self.task)
             .await
@@ -582,4 +629,328 @@ async fn a_relative_socket_path_is_taken_from_the_working_directory() {
     let _server = start(&dir.join("t.sock"), &daemon);
     let mut worker = TetragonWorker::with(relative, PathBuf::new());
     assert!(worker.instances().await.unwrap().is_empty());
+}
+
+/// Wait until the daemon has been asked for `count` event streams, and give their names.
+async fn subscriptions(daemon: &Arc<Mutex<Daemon>>, count: usize) -> Vec<Vec<String>> {
+    for _ in 0..500 {
+        let subscriptions = daemon.lock().unwrap().subscriptions.clone();
+        if subscriptions.len() >= count {
+            return subscriptions;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the worker did not open event stream number {count}");
+}
+
+/// Give the worker an incident channel, as the patch manager does when it registers it.
+fn attach(worker: &mut TetragonWorker) -> IncidentReceiver {
+    let (channel, incidents) = mpsc::channel(64);
+    worker.attach(IncidentSender::new(WorkerKind::Tetragon, channel));
+    incidents
+}
+
+/// Wait until the worker has sent `count` incidents to its channel.
+async fn incidents(channel: &mut IncidentReceiver, count: usize) -> Vec<Incident> {
+    let mut incidents = Vec::new();
+    while incidents.len() < count {
+        match tokio::time::timeout(Duration::from_secs(5), channel.recv()).await {
+            Ok(Some((kind, incident))) => {
+                assert_eq!(kind, WorkerKind::Tetragon);
+                incidents.push(incident);
+            }
+            _ => panic!("expected {count} incident(s), the worker sent {incidents:?}"),
+        }
+    }
+    incidents
+}
+
+fn a_process(pid: u32, binary: &str) -> Option<Process> {
+    Some(Process {
+        exec_id: format!("exec-{pid}"),
+        pid: Some(UInt32Value { value: pid }),
+        uid: Some(UInt32Value { value: 1000 }),
+        binary: binary.into(),
+    })
+}
+
+/// A call into the gconv module, as Tetragon reports it for the tracing policy `name`.
+fn gconv_event(name: &str, action: KprobeAction, pid: u32) -> get_events_response::Event {
+    get_events_response::Event::ProcessUprobe(ProcessUprobe {
+        process: a_process(pid, "/usr/bin/iconv"),
+        parent: a_process(1, "/usr/bin/bash"),
+        path: "/host/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so".into(),
+        symbol: "gconv".into(),
+        policy_name: name.into(),
+        action: action as i32,
+    })
+}
+
+fn counted(counters: &[(&str, u64)]) -> Counters {
+    counters.iter().map(|(name, value)| ((*name).to_owned(), *value)).collect()
+}
+
+fn stats(post: u64, signal: u64, overridden: u64) -> Option<TracingPolicyStats> {
+    Some(TracingPolicyStats {
+        action_counters: Some(TracingPolicyActionCounters {
+            post,
+            signal,
+            r#override: overridden,
+        }),
+    })
+}
+
+#[tokio::test]
+async fn instances_carry_the_counters_tetragon_keeps() {
+    use TracingPolicyState::*;
+    let mut t = setup("");
+    t.daemon().policies = vec![
+        TracingPolicyStatus {
+            stats: stats(214, 2, 3),
+            ..policy("vp-counted", TpStateEnabled)
+        },
+        TracingPolicyStatus {
+            stats: stats(0, 0, 0),
+            ..policy("vp-quiet", TpStateEnabled)
+        },
+        // A Tetragon that gives no counts.
+        policy("vp-uncounted", TpStateEnabled),
+        TracingPolicyStatus {
+            stats: stats(1, 0, 0),
+            ..policy("vp-loading", TpStateLoading)
+        },
+    ];
+
+    let instances = t.worker.instances().await.unwrap();
+    assert_eq!(
+        instances["vp-counted"].counters,
+        counted(&[("hits", 214), ("override", 3), ("signal", 2)])
+    );
+    assert_eq!(
+        instances["vp-quiet"].counters,
+        counted(&[("hits", 0), ("override", 0), ("signal", 0)])
+    );
+    assert!(instances["vp-uncounted"].counters.is_empty());
+    assert_eq!(instances["vp-loading"].counters["hits"], 1);
+}
+
+#[tokio::test]
+async fn the_events_of_the_loaded_tracing_policies_become_incidents() {
+    let mut t = setup("/host");
+    let mut channel = attach(&mut t.worker);
+
+    t.daemon().policies = vec![
+        policy("vp-monitor", TracingPolicyState::TpStateEnabled),
+        policy("vp-enforce", TracingPolicyState::TpStateEnabled),
+        policy("someone-elses", TracingPolicyState::TpStateEnabled),
+    ];
+    t.worker.instances().await.unwrap();
+    // The stream is filtered to the tracing policies the agent loaded.
+    assert_eq!(subscriptions(&t.daemon, 1).await, [["vp-enforce", "vp-monitor"]]);
+
+    t.daemon().emit("vp-monitor", gconv_event("vp-monitor", KprobeAction::Post, 4312), 1_830_000_000);
+    t.daemon().emit("vp-enforce", gconv_event("vp-enforce", KprobeAction::Override, 4377), 1_830_000_300);
+    let kprobe = |action: KprobeAction, return_action: KprobeAction| {
+        get_events_response::Event::ProcessKprobe(ProcessKprobe {
+            process: a_process(5000, "/usr/bin/fio"),
+            parent: None,
+            function_name: "__x64_sys_io_uring_register".into(),
+            action: action as i32,
+            policy_name: "vp-enforce".into(),
+            return_action: return_action as i32,
+        })
+    };
+    t.daemon().emit("vp-enforce", kprobe(KprobeAction::Sigkill, KprobeAction::Unknown), 1_830_000_301);
+    // An override that Tetragon applies on return.
+    t.daemon().emit("vp-enforce", kprobe(KprobeAction::Post, KprobeAction::Override), 1_830_000_302);
+    t.daemon().emit(
+        "vp-enforce",
+        get_events_response::Event::ProcessTracepoint(ProcessTracepoint {
+            process: a_process(5001, "/usr/bin/fio"),
+            parent: None,
+            subsys: "io_uring".into(),
+            event: "io_uring_register".into(),
+            policy_name: "vp-enforce".into(),
+            action: KprobeAction::Signal as i32,
+        }),
+        1_830_000_303,
+    );
+
+    // The worker pushes them: nobody asks.
+    let incidents = incidents(&mut channel, 5).await;
+    assert_eq!(incidents.len(), 5);
+    let at = |seconds: u64| std::time::UNIX_EPOCH + Duration::new(seconds, 500_000_000);
+    let detail = |fields: &[(&str, &str)]| -> BTreeMap<String, String> {
+        fields.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect()
+    };
+    let process = |pid: u32, binary: &str| {
+        Some(ProcessInfo {
+            pid: Some(pid),
+            uid: Some(1000),
+            binary: binary.into(),
+        })
+    };
+    // The library is reported as the host sees it, without Tetragon's root.
+    let gconv = detail(&[
+        ("library", "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so"),
+        ("symbol", "gconv"),
+    ]);
+    assert_eq!(
+        incidents[0],
+        Incident {
+            instance: "vp-monitor".into(),
+            time: at(1_830_000_000),
+            action: "post".into(),
+            process: process(4312, "/usr/bin/iconv"),
+            parent: process(1, "/usr/bin/bash"),
+            detail: gconv.clone(),
+        }
+    );
+    assert_eq!(
+        incidents[1],
+        Incident {
+            instance: "vp-enforce".into(),
+            time: at(1_830_000_300),
+            action: "override".into(),
+            process: process(4377, "/usr/bin/iconv"),
+            parent: process(1, "/usr/bin/bash"),
+            detail: gconv,
+        }
+    );
+    let actions: Vec<&str> = incidents.iter().map(|i| i.action.as_str()).collect();
+    assert_eq!(actions, ["post", "override", "signal", "override", "signal"]);
+    assert_eq!(incidents[2].detail, detail(&[("function", "__x64_sys_io_uring_register")]));
+    assert_eq!(incidents[2].parent, None);
+    assert_eq!(
+        incidents[4].detail,
+        detail(&[("subsystem", "io_uring"), ("event", "io_uring_register")])
+    );
+
+    // Each incident is sent once.
+    assert!(channel.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_worker_without_a_channel_reads_no_events() {
+    let mut t = setup("");
+    t.daemon().policies = vec![policy("vp-a", TracingPolicyState::TpStateEnabled)];
+    t.worker.instances().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(t.daemon().subscriptions.is_empty());
+
+    // Once it has one, the next listing opens the stream.
+    let mut channel = attach(&mut t.worker);
+    t.worker.instances().await.unwrap();
+    assert_eq!(subscriptions(&t.daemon, 1).await, [["vp-a"]]);
+    t.daemon().emit("vp-a", gconv_event("vp-a", KprobeAction::Post, 7), 1_830_000_000);
+    assert_eq!(incidents(&mut channel, 1).await[0].instance, "vp-a");
+}
+
+#[tokio::test]
+async fn the_event_stream_follows_the_tracing_policies_and_is_opened_again() {
+    use TracingPolicyState::TpStateEnabled;
+    common::init_logging();
+    let dir = common::temp_dir("tetragon");
+    let socket = dir.join("tetragon.sock");
+    let daemon = Arc::new(Mutex::new(Daemon::default()));
+    let server = start(&socket, &daemon);
+    let mut worker = TetragonWorker::with(socket.clone(), PathBuf::new());
+    let mut channel = attach(&mut worker);
+
+    // No tracing policy of the agent: no stream, which would carry every event of the host.
+    daemon.lock().unwrap().policies = vec![policy("someone-elses", TpStateEnabled)];
+    worker.instances().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(daemon.lock().unwrap().subscriptions.is_empty());
+
+    daemon.lock().unwrap().policies = vec![policy("vp-a", TpStateEnabled)];
+    worker.instances().await.unwrap();
+    assert_eq!(subscriptions(&daemon, 1).await, [["vp-a"]]);
+
+    // The same tracing policies: the stream stays.
+    worker.instances().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(daemon.lock().unwrap().subscriptions.len(), 1);
+
+    // Another set: a new stream for exactly that set.
+    daemon.lock().unwrap().policies =
+        vec![policy("vp-a", TpStateEnabled), policy("vp-b", TpStateEnabled)];
+    worker.instances().await.unwrap();
+    let opened = subscriptions(&daemon, 2).await;
+    assert_eq!(opened[1], ["vp-a", "vp-b"]);
+    daemon.lock().unwrap().emit("vp-b", gconv_event("vp-b", KprobeAction::Post, 7), 1_830_000_000);
+    assert_eq!(incidents(&mut channel, 1).await[0].instance, "vp-b");
+
+    // Tetragon restarts: the stream is opened again without the worker being called.
+    server.stop().await;
+    let _server = start(&socket, &daemon);
+    let opened = subscriptions(&daemon, 3).await;
+    assert_eq!(opened[2], ["vp-a", "vp-b"]);
+    daemon.lock().unwrap().emit("vp-a", gconv_event("vp-a", KprobeAction::Post, 8), 1_830_000_001);
+    assert_eq!(incidents(&mut channel, 1).await[0].instance, "vp-a");
+    // The break was logged. Other tests stop their daemon too, so the line is not unique.
+    assert!(!common::logged("the Tetragon event stream ended: Tetragon closed it").is_empty());
+}
+
+/// The patch manager with the real Tetragon worker: a hit is reported under its patch.
+#[tokio::test]
+async fn a_hit_is_reported_under_its_patch() {
+    let dir = common::temp_dir("tetragon");
+    let socket = dir.join("tetragon.sock");
+    let daemon = Arc::new(Mutex::new(Daemon {
+        regs_change: Some(Some(true)),
+        ..Daemon::default()
+    }));
+    let _server = start(&socket, &daemon);
+    let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("cve-examples");
+    let mut manager = PatchManager::new(examples);
+    manager.register(Box::new(TetragonWorker::with(socket, PathBuf::from("/host"))));
+    let patch_id = format!("{GCONV}/{GCONV_PATCH}");
+
+    manager
+        .set_policy(
+            parse(&format!(
+                r#"{{"revision": 1, "packages": {{"{GCONV}": {{"{GCONV_PATCH}": {{"mode": "enforce"}}}}}}}}"#
+            ))
+            .unwrap(),
+        )
+        .await;
+    let name = manager.packages[GCONV].assignments[GCONV_PATCH].active.clone().unwrap().name;
+    subscriptions(&daemon, 1).await;
+
+    // One call into the module is failed: Tetragon counts it and posts an event.
+    {
+        let mut daemon = daemon.lock().unwrap();
+        daemon.policies[0].stats = stats(1, 0, 1);
+        daemon.emit(&name, gconv_event(&name, KprobeAction::Override, 4377), 1_830_000_000);
+    }
+    for _ in 0..500 {
+        manager.check().await;
+        if !manager.reports[&patch_id].incidents.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let report = &manager.reports[&patch_id];
+    assert_eq!(report.records.len(), 1);
+    let record = &report.records[0];
+    assert_eq!((record.instance.name.as_str(), record.instance.mode), (name.as_str(), Mode::Enforce));
+    assert_eq!(
+        record.counters(),
+        counted(&[("hits", 1), ("override", 1), ("signal", 0), ("binaries", 1)])
+    );
+    assert_eq!(report.incidents.len(), 1);
+    let incident = &report.incidents[0];
+    assert_eq!(incident.instance, record.instance);
+    // The worker sent only the instance name: the patch manager added the rest.
+    assert_eq!((incident.run, incident.sequence), (manager.run, 1));
+    assert_eq!((incident.patch.as_str(), incident.worker), (patch_id.as_str(), WorkerKind::Tetragon));
+    assert_eq!(manager.ring.after(0, None).incidents, [incident]);
+    assert_eq!(incident.action, "override");
+    assert_eq!(incident.process.as_ref().unwrap().binary, "/usr/bin/iconv");
+    assert_eq!(
+        incident.detail["library"],
+        "/usr/lib/x86_64-linux-gnu/gconv/ISO-2022-CN-EXT.so"
+    );
 }
